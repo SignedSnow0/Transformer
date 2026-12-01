@@ -55,13 +55,18 @@ classification head.
 
 - Default data: `data/sms-spam-full.tsv` (5,574 messages)
 - Default training length: 1,000 steps
+- Default model: 4 layers, `d_model=128`, `d_ff=512`, 4 heads, `max_len=128`
 - Loss: inverse-frequency-weighted cross-entropy
-- Checkpoint selection: validation ROC AUC
 - Decision threshold: chosen on validation to maximize F1
 
-Duplicate messages are removed before a deterministic 80/10/10 split. The test
-split is scored once with the threshold selected on validation, so test data
-never influences checkpoint or threshold selection.
+Duplicate messages are removed before a deterministic 80/10/10 split. Training
+always runs the requested number of steps. The final weights are scored on the
+validation split to choose the threshold, and the test split is scored once with
+that threshold, so test data never influences the model or threshold.
+
+The compact default keeps a 1,000-step CPU run practical. BERT-base dimensions
+are still available through the capacity flags, but that size needs far more
+than 1,000 single-example steps to learn beyond the class prior.
 
 ### Fixed-length sequence reversal
 
@@ -98,13 +103,15 @@ cargo run --release -- --cpu --reverse
 The binary uses WebGPU when an adapter is available and falls back to CPU
 otherwise. Pass `--cpu` to force the CPU backend.
 
-The two corpus-backed examples default to BERT-base dimensions:
-`d_model=768`, `d_ff=3072`, 12 heads, 12 layers, `max_len=512`, and
-`dropout=0.1`, with a 30,000-piece WordPiece vocabulary for MLM. The MLM
-learning rate defaults to `1e-3` with 500 warmup steps; the spam example
-defaults to `1e-4` with 50 warmup steps. The reversal demo uses the smaller
-defaults listed above, a learning rate of `3e-3`, and 100 warmup steps. For
-quick experiments, pass a smaller capacity, fewer steps, or a different corpus:
+The MLM example defaults to BERT-base dimensions: `d_model=768`, `d_ff=3072`,
+12 heads, 12 layers, `max_len=512`, and `dropout=0.1`, with a 30,000-piece
+WordPiece vocabulary. The spam example defaults to a compact 4-layer model
+(`d_model=128`, `d_ff=512`, 4 heads, `max_len=128`) so its 1,000-step CPU run
+learns useful features. The MLM learning rate defaults to `1e-3` with 500
+warmup steps; the spam example defaults to `1e-4` with 50 warmup steps. The
+reversal demo uses the smaller defaults listed above, a learning rate of
+`3e-3`, and 100 warmup steps. For quick experiments, pass a smaller capacity,
+fewer steps, or a different corpus:
 
 ```bash
 cargo run --release -- --cpu --d-model 64 --d-ff 128 --n-heads 4 --layers 2 \

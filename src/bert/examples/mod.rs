@@ -93,6 +93,25 @@ impl ModelCapacity {
         }
     }
 
+    /// Compact defaults for the spam classification demo.
+    ///
+    /// The MLM example defaults to BERT-base dimensions because it is meant to
+    /// be trained at scale. Spam is a small single-label task and its default
+    /// run is only 1,000 steps, so a BERT-base encoder would remain close to its
+    /// initialization and collapse to the class prior. This compact model
+    /// learns useful features in about a minute on a CPU; every capacity flag
+    /// still overrides these values for larger experiments.
+    pub(crate) fn spam_default() -> Self {
+        Self {
+            d_model: 128,
+            d_ff: 512,
+            n_heads: 4,
+            n_layers: 4,
+            max_len: 128,
+            dropout: 0.1,
+        }
+    }
+
     pub(crate) fn validate(&self) -> std::result::Result<(), String> {
         if self.d_model == 0 || self.d_ff == 0 || self.n_heads == 0 || self.n_layers == 0 {
             return Err("model dimensions must be greater than zero".to_string());
@@ -160,8 +179,6 @@ impl<R: Runtime> Checkpoint<R> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EarlyStopping {
     best_loss: f32,
-    best_score: f32,
-    best_step: usize,
     stale_validations: usize,
 }
 
@@ -169,8 +186,6 @@ impl EarlyStopping {
     pub(crate) fn new() -> Self {
         Self {
             best_loss: f32::INFINITY,
-            best_score: f32::NEG_INFINITY,
-            best_step: 0,
             stale_validations: 0,
         }
     }
@@ -178,39 +193,10 @@ impl EarlyStopping {
     /// Records one validation loss.
     ///
     /// Returns whether this is a new best and whether training should stop.
-    pub(crate) fn observe(
-        &mut self,
-        step: usize,
-        loss: f32,
-        min_delta: f32,
-        patience: usize,
-    ) -> (bool, bool) {
+    pub(crate) fn observe(&mut self, loss: f32, min_delta: f32, patience: usize) -> (bool, bool) {
         let improved = loss + min_delta < self.best_loss;
         if improved {
             self.best_loss = loss;
-            self.best_step = step;
-            self.stale_validations = 0;
-        } else {
-            self.stale_validations += 1;
-        }
-        let should_stop = patience > 0 && self.stale_validations >= patience;
-        (improved, should_stop)
-    }
-
-    /// Records one validation score where larger is better.
-    ///
-    /// Returns whether this is a new best and whether training should stop.
-    pub(crate) fn observe_score(
-        &mut self,
-        step: usize,
-        score: f32,
-        min_delta: f32,
-        patience: usize,
-    ) -> (bool, bool) {
-        let improved = score > self.best_score + min_delta;
-        if improved {
-            self.best_score = score;
-            self.best_step = step;
             self.stale_validations = 0;
         } else {
             self.stale_validations += 1;
@@ -235,7 +221,8 @@ impl ExampleKind {
     fn default_capacity(self) -> ModelCapacity {
         match self {
             Self::Reverse => ModelCapacity::reverse_default(),
-            Self::MaskedLanguageModel | Self::Spam => ModelCapacity::default(),
+            Self::Spam => ModelCapacity::spam_default(),
+            Self::MaskedLanguageModel => ModelCapacity::default(),
         }
     }
 }
@@ -499,11 +486,11 @@ mod tests {
     #[test]
     fn test_early_stopping_tracks_best_and_patience() {
         let mut stopping = EarlyStopping::new();
-        assert_eq!(stopping.observe(0, 2.0, 0.0, 2), (true, false));
-        assert_eq!(stopping.observe(10, 1.0, 0.0, 2), (true, false));
-        assert_eq!(stopping.observe(20, 1.5, 0.0, 2), (false, false));
-        assert_eq!(stopping.observe(30, 1.4, 0.0, 2), (false, true));
-        assert_eq!(stopping.observe(40, 0.5, 0.0, 0), (true, false));
+        assert_eq!(stopping.observe(2.0, 0.0, 2), (true, false));
+        assert_eq!(stopping.observe(1.0, 0.0, 2), (true, false));
+        assert_eq!(stopping.observe(1.5, 0.0, 2), (false, false));
+        assert_eq!(stopping.observe(1.4, 0.0, 2), (false, true));
+        assert_eq!(stopping.observe(0.5, 0.0, 0), (true, false));
     }
 
     #[test]

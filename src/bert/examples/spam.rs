@@ -7,8 +7,8 @@
 //! uses inverse-frequency class weights because the corpus is too imbalanced
 //! for plain cross-entropy, then selects the spam-probability threshold on the
 //! validation split so weighted training does not turn every message into spam.
-//! Checkpoint selection also uses validation ROC AUC; the test split is scored
-//! once with the validation threshold.
+//! Training always runs for the requested number of steps; the final weights
+//! are used for validation, the test report, and sample predictions.
 //!
 //! As in the masked-language-model example, the loss and its logit gradient are
 //! computed with device tensor operations. A training step reads back no tensor
@@ -19,8 +19,8 @@
 //! `data/README.md` for provenance.
 
 use super::{
-    BERT_VOCAB_SIZE, Checkpoint, DEFAULT_SPAM_DATA, DEFAULT_SPAM_STEPS, EarlyStopping, ExampleArgs,
-    ExampleKind, reservoir_sample, split_train_validation_test,
+    BERT_VOCAB_SIZE, DEFAULT_SPAM_DATA, DEFAULT_SPAM_STEPS, ExampleArgs, ExampleKind,
+    reservoir_sample, split_train_validation_test,
 };
 use crate::autograd::{Graph, NodeId};
 use crate::bert::Bert;
@@ -274,12 +274,6 @@ pub struct SpamTrainConfig {
     pub schedule: LRSchedule,
     /// Validate every this many steps. Zero validates only at the start/end.
     pub validation_interval: usize,
-    /// Stop after this many validations without improvement. Zero disables it.
-    pub patience: usize,
-    /// Minimum loss decrease counted as an improvement.
-    pub min_delta: f32,
-    /// Restore the best validation parameters before returning.
-    pub restore_best: bool,
 }
 
 impl Default for SpamTrainConfig {
@@ -298,18 +292,12 @@ impl Default for SpamTrainConfig {
                 min_lr_ratio: 0.1,
             },
             validation_interval,
-            patience: 10,
-            min_delta: 1e-4,
-            restore_best: true,
         }
     }
 }
 
 impl SpamTrainConfig {
     fn validate(&self) -> Result<()> {
-        if !self.min_delta.is_finite() || self.min_delta < 0.0 {
-            return invalid("min_delta", "must be finite and non-negative");
-        }
         self.schedule.validate()
     }
 }
@@ -351,7 +339,7 @@ pub struct SpamEvaluation {
     pub f1: f32,
 }
 
-/// Losses, validation scores, and checkpoints collected during spam training.
+/// Losses and validation scores collected during spam training.
 #[derive(Debug, Clone, Default)]
 pub struct SpamHistory {
     /// Training loss for every step.
@@ -360,16 +348,12 @@ pub struct SpamHistory {
     pub learning_rates: Vec<f32>,
     /// Evaluation at step zero and every validation point.
     pub evaluations: Vec<SpamEvaluation>,
-    /// Best evaluation by threshold-independent validation ROC AUC.
-    pub best_evaluation: Option<SpamEvaluation>,
-    /// Final validation evaluation of the parameters left in the graph.
+    /// Final validation evaluation of the final parameters.
     pub final_evaluation: Option<SpamEvaluation>,
     /// Final test evaluation at the threshold selected on validation.
     pub final_test_evaluation: Option<SpamEvaluation>,
     /// Number of optimizer steps actually run.
     pub steps_run: usize,
-    /// Whether early stopping ended training before `steps`.
-    pub stopped_early: bool,
 }
 
 impl SpamHistory {
@@ -396,7 +380,7 @@ pub struct SpamTrainingSet<'a> {
     pub vocab: &'a BertVocab,
     /// Labelled messages used for training.
     pub train_records: &'a [SpamRecord],
-    /// Held-out labelled messages used for checkpoint and threshold selection.
+    /// Held-out labelled messages used for threshold selection and reporting.
     pub validation_records: &'a [SpamRecord],
     /// Labelled messages used once for the final test report.
     pub test_records: &'a [SpamRecord],
@@ -444,10 +428,9 @@ fn inverse_frequency_weights(records: &[SpamRecord]) -> [f32; SPAM_CLASSES] {
 ///
 /// Validation runs at step zero, at every `validation_interval`, and at the
 /// final step. Each validation pass selects the spam-probability threshold that
-/// maximizes validation F1, but checkpoints by threshold-independent ROC AUC.
-/// After restoring the best checkpoint, the test split is scored once with the
-/// validation threshold; the test data never influences checkpoint or threshold
-/// selection.
+/// maximizes validation F1. Training always runs for the requested number of
+/// steps; the final weights are used to score the test split once at the last
+/// validation threshold. The test data never influences threshold selection.
 ///
 /// # Errors
 ///
@@ -483,7 +466,7 @@ where
     // The UCI corpus is roughly 6.5:1 ham-to-spam. Without correction, the
     // global minimum of unweighted cross-entropy is to predict ham for every
     // message. Inverse-frequency weights make both classes contribute equally
-    // to the training objective and to checkpoint selection.
+    // to the training objective and to validation threshold selection.
     let class_weights = inverse_frequency_weights(data.train_records);
 
     let mut parameters = model.parameters();
@@ -493,8 +476,6 @@ where
 
     let mut optimizer = AdamW::<R>::new(config.optimizer, &parameters)?;
     let mut history = SpamHistory::default();
-    let mut stopping = EarlyStopping::new();
-    let mut best_checkpoint: Option<Checkpoint<R>> = None;
     let validation_data = SpamEvaluationSet {
         vocab: data.vocab,
         records: data.validation_records,
@@ -515,17 +496,11 @@ where
         class_weights,
     )?;
     history.evaluations.push(initial);
-    let (improved, _) = stopping.observe_score(0, initial.auc, config.min_delta, config.patience);
-    if improved {
-        history.best_evaluation = Some(initial);
-        best_checkpoint = Some(Checkpoint::capture(graph, &parameters, 0)?);
-    }
 
     let mut step_losses: Vec<Tensor<R>> = Vec::with_capacity(config.steps);
     let peak_learning_rate = config.optimizer.learning_rate;
     let started = Instant::now();
     let mut last_step = 0;
-    let mut stopped_early = false;
 
     for step in 1..=config.steps {
         let learning_rate = config
@@ -579,42 +554,18 @@ where
                 class_weights,
             )?;
             history.evaluations.push(evaluation);
-            let (improved, should_stop) =
-                stopping.observe_score(step, evaluation.auc, config.min_delta, config.patience);
-            if improved {
-                history.best_evaluation = Some(evaluation);
-                best_checkpoint = Some(Checkpoint::capture(graph, &parameters, step)?);
-            }
-            if should_stop {
-                stopped_early = step < config.steps;
-                break;
-            }
         }
     }
 
     history.steps_run = last_step;
-    history.stopped_early = stopped_early;
 
-    let final_step = best_checkpoint
-        .as_ref()
-        .filter(|_| config.restore_best)
-        .map_or(last_step, Checkpoint::step);
-    if config.restore_best
-        && let Some(checkpoint) = best_checkpoint.as_ref()
-    {
-        checkpoint.restore(graph, &parameters)?;
-        graph.truncate(base_len);
-    }
-
-    let final_validation = evaluate_spam(
-        graph,
-        device,
-        model,
-        head,
-        validation_data,
-        final_step,
-        class_weights,
-    )?;
+    // The loop always validates at the final step (or step zero when `steps`
+    // is zero), so the last recorded evaluation already describes the final
+    // weights and its threshold is the one used for the test split.
+    let final_validation = *history
+        .evaluations
+        .last()
+        .expect("an initial validation always runs");
     let test_threshold = final_validation.threshold;
     let final_test = evaluate_spam_at_threshold(
         graph,
@@ -626,7 +577,7 @@ where
             records: data.test_records,
             max_len: data.max_len,
         },
-        final_step,
+        last_step,
         class_weights,
         test_threshold,
     )?;
@@ -897,13 +848,14 @@ where
         .iter()
         .filter(|&&(_, label)| label == SPAM)
         .count();
+    let auc = roc_auc(&probabilities);
 
     Ok(SpamEvaluation {
         step,
         loss: read_scalar(total_loss)? / data.records.len() as f32,
         weighted_loss: read_scalar(total_weighted_loss)? / data.records.len() as f32,
         threshold: metrics.threshold,
-        auc: roc_auc(&probabilities),
+        auc,
         accuracy: metrics.accuracy,
         examples: data.records.len(),
         spam_examples,
@@ -1148,7 +1100,6 @@ where
                 min_lr_ratio: 0.1,
             },
             validation_interval,
-            ..SpamTrainConfig::default()
         },
         &mut rng,
     )?;
@@ -1163,33 +1114,15 @@ where
         };
 
         println!();
-        println!(
-            "Training summary: {} steps run; best validation checkpoint at step {}.",
-            history.steps_run, validation.step
-        );
+        println!("Training summary: {} steps run.", history.steps_run);
         println!(
             "  training loss:   {:.4} (mean), {:.4} (last step)",
             mean_training_loss,
             history.final_loss().unwrap_or(f32::NAN)
         );
-        if let Some(best) = history.best_evaluation {
-            println!(
-                "  best validation: ROC AUC {:.4} at step {} (F1 {:.1}% at threshold {:.3})",
-                best.auc,
-                best.step,
-                best.f1 * 100.0,
-                best.threshold
-            );
-        }
-        if history.stopped_early {
-            println!("  early stopping ended training before the requested steps");
-        }
 
         println!();
-        print_spam_evaluation(
-            "Validation (checkpoint and threshold selection)",
-            &validation,
-        );
+        print_spam_evaluation("Validation (threshold selection)", &validation);
         println!();
         print_spam_evaluation("Test (held out; uses validation threshold)", &test);
     }
@@ -1460,11 +1393,14 @@ mod tests {
         assert_eq!(history.losses.len(), 4);
         assert_eq!(history.learning_rates.len(), 4);
         assert_eq!(history.steps_run, 4);
-        assert!(!history.stopped_early);
         assert!(history.evaluations.len() >= 2);
-        assert!(history.best_evaluation.is_some());
+        assert_eq!(
+            history.evaluations.last().map(|evaluation| evaluation.step),
+            Some(4)
+        );
         assert!(history.losses.iter().all(|loss| loss.is_finite()));
         let evaluation = history.final_evaluation.expect("final evaluation");
+        assert_eq!(evaluation.step, 4);
         assert_eq!(evaluation.examples, 2);
         assert_eq!(evaluation.spam_examples + evaluation.ham_examples, 2);
         assert_eq!(

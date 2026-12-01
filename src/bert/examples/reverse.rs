@@ -417,7 +417,7 @@ where
 
     let initial = evaluate_reverse(graph, device, model, head, data.validation_examples, 0)?;
     history.evaluations.push(initial);
-    let (improved, _) = stopping.observe(0, initial.loss, config.min_delta, config.patience);
+    let (improved, _) = stopping.observe(initial.loss, config.min_delta, config.patience);
     if improved {
         history.best_evaluation = Some(initial);
         best_checkpoint = Some(Checkpoint::capture(graph, &parameters, 0)?);
@@ -472,7 +472,7 @@ where
                 evaluate_reverse(graph, device, model, head, data.validation_examples, step)?;
             history.evaluations.push(evaluation);
             let (improved, should_stop) =
-                stopping.observe(step, evaluation.loss, config.min_delta, config.patience);
+                stopping.observe(evaluation.loss, config.min_delta, config.patience);
             if improved {
                 history.best_evaluation = Some(evaluation);
                 best_checkpoint = Some(Checkpoint::capture(graph, &parameters, step)?);

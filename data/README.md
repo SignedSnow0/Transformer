@@ -39,17 +39,18 @@ cargo run --release -- --cpu --spam
 cargo run --release -- --cpu --reverse
 ```
 
-The corpus-backed defaults are 20,000 MLM steps / 1,000 spam steps with
+The corpus-backed defaults are 20,000 MLM steps / 1,000 spam steps. MLM uses
 BERT-base dimensions: `d_model=768`, `d_ff=3072`, 12 heads, 12 layers,
-`max_len=512`, and `dropout=0.1`, with a 30,000-piece WordPiece vocabulary for
-MLM. MLM validation uses a fixed sample of up to 512 validation examples so
-longer runs stay practical and selects checkpoints by validation masked-token
-loss. Spam training uses inverse-frequency class weights, selects checkpoints
-by validation ROC AUC, and chooses the decision threshold on validation F1.
-Both evaluate the test split once, after all selection decisions are complete;
-MLM uses a fixed sample of up to 512 examples, while spam scores every test
-message. Pass positional `[DATA_TSV] [STEPS]`, capacity flags, or `--lr` to
-override the defaults.
+`max_len=512`, and `dropout=0.1`, with a 30,000-piece WordPiece vocabulary; its
+validation uses a fixed sample of up to 512 examples so longer runs stay
+practical and selects checkpoints by validation masked-token loss. Spam uses a
+compact 4-layer model (`d_model=128`, `d_ff=512`, 4 heads, `max_len=128`) so a
+1,000-step CPU run learns useful features; it applies inverse-frequency class
+weights and chooses the decision threshold on validation F1. Both evaluate the
+test split once, after all selection decisions are complete; MLM uses a fixed
+sample of up to 512 examples, while spam scores every test message. Pass
+positional `[DATA_TSV] [STEPS]`, capacity flags, or `--lr` to override the
+defaults.
 
 The reversal demo uses no data file and takes only `[STEPS]`. It defaults to
 5,000 steps, 4 content tokens, and a small 2-layer model; use `--seq-len`,
