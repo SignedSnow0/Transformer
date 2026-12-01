@@ -4,12 +4,16 @@
 //! one of these examples. `mlm.rs` contains the whole English–Italian masked
 //! language-model example (data loading, masking, training, evaluation, and
 //! prediction); `spam.rs` contains the whole labelled SMS classification
-//! example. The generic BERT model lives in the parent `bert` module.
+//! example; and `reverse.rs` contains a synthetic fixed-length sequence
+//! reversal task that uses the encoder with a per-position classification
+//! head. The generic BERT model lives in the parent `bert` module.
 
 mod mlm;
+mod reverse;
 mod spam;
 
 pub use mlm::run_mlm;
+pub use reverse::run_reverse;
 pub use spam::run_spam;
 
 use crate::autograd::{Graph, NodeId};
@@ -24,26 +28,30 @@ use std::path::PathBuf;
 
 /// Probability used by the masked-language-model example.
 pub(crate) const MASK_PROBABILITY: f32 = 0.15;
-/// Maximum sequence length used by both examples by default.
-pub(crate) const MAX_LEN: usize = 64;
+/// Maximum sequence length used by the corpus-backed examples by default.
+pub(crate) const MAX_LEN: usize = 512;
 /// Default corpus for the masked-language-model example.
 pub(crate) const DEFAULT_MLM_DATA: &str = "data/eng-it-full.tsv";
 /// Default corpus for the spam example.
 pub(crate) const DEFAULT_SPAM_DATA: &str = "data/sms-spam-full.tsv";
 /// Default optimizer steps for the masked-language-model example.
 pub(crate) const DEFAULT_MLM_STEPS: usize = 20_000;
-/// Default BPE vocabulary size for the masked-language-model example.
-pub(crate) const MLM_VOCAB_SIZE: usize = 8_000;
-/// Number of training pairs used to learn BPE merges on large corpora.
+/// BERT-base WordPiece vocabulary size.
+pub(crate) const BERT_VOCAB_SIZE: usize = 30_000;
+/// Number of training pairs used to learn subword merges on large corpora.
 pub(crate) const MLM_VOCAB_CORPUS_PAIRS: usize = 20_000;
-/// Maximum number of fixed held-out examples used for validation.
+/// Maximum number of fixed held-out examples used for validation and test.
 pub(crate) const MLM_MAX_EVAL_EXAMPLES: usize = 512;
 /// Default linear warmup length for the MLM learning-rate schedule.
 pub(crate) const MLM_WARMUP_STEPS: usize = 500;
 /// Default optimizer steps for the spam example.
 pub(crate) const DEFAULT_SPAM_STEPS: usize = 1_000;
+/// Default optimizer steps for the sequence-reversal example.
+pub(crate) const DEFAULT_REVERSE_STEPS: usize = 5_000;
+/// Default number of content tokens in a reversal example.
+pub(crate) const DEFAULT_REVERSE_SEQ_LEN: usize = 4;
 
-/// Model size settings shared by both demos.
+/// Model size settings shared by all three demos.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ModelCapacity {
     pub d_model: usize,
@@ -57,10 +65,10 @@ pub(crate) struct ModelCapacity {
 impl Default for ModelCapacity {
     fn default() -> Self {
         Self {
-            d_model: 128,
-            d_ff: 256,
-            n_heads: 4,
-            n_layers: 2,
+            d_model: 768,
+            d_ff: 3072,
+            n_heads: 12,
+            n_layers: 12,
             max_len: MAX_LEN,
             dropout: 0.1,
         }
@@ -68,6 +76,23 @@ impl Default for ModelCapacity {
 }
 
 impl ModelCapacity {
+    /// Compact defaults for the synthetic reversal task.
+    ///
+    /// The corpus-backed examples default to BERT-base dimensions because they
+    /// are meant to be trained at scale. Reversal is a toy task, so it starts
+    /// from a small model that trains in seconds to minutes on a CPU; every
+    /// capacity flag still overrides these values.
+    pub(crate) fn reverse_default() -> Self {
+        Self {
+            d_model: 64,
+            d_ff: 128,
+            n_heads: 4,
+            n_layers: 2,
+            max_len: 16,
+            dropout: 0.1,
+        }
+    }
+
     pub(crate) fn validate(&self) -> std::result::Result<(), String> {
         if self.d_model == 0 || self.d_ff == 0 || self.n_heads == 0 || self.n_layers == 0 {
             return Err("model dimensions must be greater than zero".to_string());
@@ -135,6 +160,7 @@ impl<R: Runtime> Checkpoint<R> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EarlyStopping {
     best_loss: f32,
+    best_score: f32,
     best_step: usize,
     stale_validations: usize,
 }
@@ -143,6 +169,7 @@ impl EarlyStopping {
     pub(crate) fn new() -> Self {
         Self {
             best_loss: f32::INFINITY,
+            best_score: f32::NEG_INFINITY,
             best_step: 0,
             stale_validations: 0,
         }
@@ -169,24 +196,73 @@ impl EarlyStopping {
         let should_stop = patience > 0 && self.stale_validations >= patience;
         (improved, should_stop)
     }
+
+    /// Records one validation score where larger is better.
+    ///
+    /// Returns whether this is a new best and whether training should stop.
+    pub(crate) fn observe_score(
+        &mut self,
+        step: usize,
+        score: f32,
+        min_delta: f32,
+        patience: usize,
+    ) -> (bool, bool) {
+        let improved = score > self.best_score + min_delta;
+        if improved {
+            self.best_score = score;
+            self.best_step = step;
+            self.stale_validations = 0;
+        } else {
+            self.stale_validations += 1;
+        }
+        let should_stop = patience > 0 && self.stale_validations >= patience;
+        (improved, should_stop)
+    }
 }
 
-/// Parsed command-line arguments used by both demos.
+/// Which demo is parsing arguments.
+///
+/// The corpus-backed demos share a `[DATA_TSV] [STEPS]` positional layout. The
+/// synthetic reversal demo has no data file and takes only `[STEPS]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExampleKind {
+    MaskedLanguageModel,
+    Spam,
+    Reverse,
+}
+
+impl ExampleKind {
+    fn default_capacity(self) -> ModelCapacity {
+        match self {
+            Self::Reverse => ModelCapacity::reverse_default(),
+            Self::MaskedLanguageModel | Self::Spam => ModelCapacity::default(),
+        }
+    }
+}
+
+/// Parsed command-line arguments used by all demos.
 #[derive(Debug, Clone)]
 pub(crate) struct ExampleArgs {
     pub data_path: Option<PathBuf>,
     pub steps: Option<usize>,
+    pub learning_rate: Option<f32>,
     pub capacity: ModelCapacity,
+    /// Content length for the synthetic reversal task.
+    pub sequence_length: Option<usize>,
 }
 
 impl ExampleArgs {
     /// Parses arguments after removing the backend flags handled by `main`.
-    pub(crate) fn parse() -> std::result::Result<Self, Box<dyn StdError>> {
+    pub(crate) fn parse(kind: ExampleKind) -> std::result::Result<Self, Box<dyn StdError>> {
         let raw: Vec<String> = env::args()
             .skip(1)
-            .filter(|argument| argument != "--cpu" && argument != "--spam")
+            .filter(|argument| {
+                argument != "--cpu" && argument != "--spam" && argument != "--reverse"
+            })
             .collect();
-        let mut capacity = ModelCapacity::default();
+        let mut capacity = kind.default_capacity();
+        let mut args_learning_rate = None;
+        let mut sequence_length = None;
         let mut positional: Vec<String> = Vec::new();
         let mut index = 0;
 
@@ -218,6 +294,41 @@ impl ExampleArgs {
                         _ => unreachable!(),
                     }
                 }
+                "--lr" => {
+                    let value = match inline_value {
+                        Some(value) => value,
+                        None => {
+                            index += 1;
+                            raw.get(index)
+                                .cloned()
+                                .ok_or_else(|| format!("{name} requires a value"))?
+                        }
+                    };
+                    let learning_rate: f32 = parse_value(name, &value)?;
+                    if !learning_rate.is_finite() || learning_rate <= 0.0 {
+                        return Err("--lr must be a positive finite number".into());
+                    }
+                    args_learning_rate = Some(learning_rate);
+                }
+                "--seq-len" => {
+                    if kind != ExampleKind::Reverse {
+                        return Err("--seq-len is only used by --reverse".into());
+                    }
+                    let value = match inline_value {
+                        Some(value) => value,
+                        None => {
+                            index += 1;
+                            raw.get(index)
+                                .cloned()
+                                .ok_or_else(|| format!("{name} requires a value"))?
+                        }
+                    };
+                    let length: usize = parse_value(name, &value)?;
+                    if length == 0 {
+                        return Err("--seq-len must be greater than zero".into());
+                    }
+                    sequence_length = Some(length);
+                }
                 _ if argument.starts_with('-') => {
                     return Err(format!("unknown option `{argument}`").into());
                 }
@@ -229,20 +340,39 @@ impl ExampleArgs {
         capacity
             .validate()
             .map_err(Into::<Box<dyn StdError>>::into)?;
-        if positional.len() > 2 {
-            return Err("expected at most two positional arguments: [DATA_TSV] [STEPS]".into());
-        }
 
-        let data_path = positional.first().cloned().map(PathBuf::from);
-        let steps = match positional.get(1) {
-            Some(value) => Some(parse_value("STEPS", value)?),
-            None => None,
+        let (data_path, steps) = match kind {
+            ExampleKind::MaskedLanguageModel | ExampleKind::Spam => {
+                if positional.len() > 2 {
+                    return Err(
+                        "expected at most two positional arguments: [DATA_TSV] [STEPS]".into(),
+                    );
+                }
+                let data_path = positional.first().cloned().map(PathBuf::from);
+                let steps = match positional.get(1) {
+                    Some(value) => Some(parse_value("STEPS", value)?),
+                    None => None,
+                };
+                (data_path, steps)
+            }
+            ExampleKind::Reverse => {
+                if positional.len() > 1 {
+                    return Err("expected at most one positional argument: [STEPS]".into());
+                }
+                let steps = match positional.first() {
+                    Some(value) => Some(parse_value("STEPS", value)?),
+                    None => None,
+                };
+                (None, steps)
+            }
         };
 
         Ok(Self {
             data_path,
             steps,
+            learning_rate: args_learning_rate,
             capacity,
+            sequence_length,
         })
     }
 }
@@ -257,21 +387,37 @@ where
         .map_err(|error| format!("invalid value for {name}: {error}").into())
 }
 
-/// Holds out every `nth` item for evaluation and returns `(train, evaluation)`.
+/// Shuffles `items` deterministically and splits them into train, validation,
+/// and test sets (roughly 80/10/10).
 ///
-/// Both examples use this helper with `nth = 10`, so their splits are
-/// deterministic without needing to shuffle the generated corpora.
-pub(crate) fn split_every_nth<T: Clone>(items: &[T], nth: usize) -> (Vec<T>, Vec<T>) {
-    let mut training = Vec::new();
-    let mut evaluation = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        if nth > 0 && index % nth == 0 {
-            evaluation.push(item.clone());
-        } else {
-            training.push(item.clone());
-        }
+/// Callers pass a fixed-seed RNG so runs are reproducible. The validation set
+/// is used for checkpoint selection and threshold tuning; the test set is only
+/// scored after those decisions are made.
+pub(crate) fn split_train_validation_test<T: Clone>(
+    items: &[T],
+    rng: &mut impl RngExt,
+) -> (Vec<T>, Vec<T>, Vec<T>) {
+    let mut shuffled = items.to_vec();
+    for index in (1..shuffled.len()).rev() {
+        let swap = rng.random_range(0..=index);
+        shuffled.swap(index, swap);
     }
-    (training, evaluation)
+
+    let total = shuffled.len();
+    let validation_count = if total >= 3 {
+        (total / 10).max(1)
+    } else if total >= 2 {
+        1
+    } else {
+        0
+    };
+    let test_count = if total >= 3 { (total / 10).max(1) } else { 0 };
+    let train_count = total.saturating_sub(validation_count + test_count);
+
+    let validation = shuffled[train_count..train_count + validation_count].to_vec();
+    let test = shuffled[train_count + validation_count..].to_vec();
+    shuffled.truncate(train_count);
+    (shuffled, validation, test)
 }
 
 /// Selects up to `limit` items uniformly at random without replacement.
@@ -301,12 +447,38 @@ pub(crate) fn reservoir_sample<T: Clone>(
 mod tests {
     use super::*;
     use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    #[test]
+    fn test_split_is_deterministic_and_disjoint() {
+        let items: Vec<usize> = (0..100).collect();
+        let mut first_rng = StdRng::seed_from_u64(7);
+        let mut second_rng = StdRng::seed_from_u64(7);
+        let (first_train, first_validation, first_test) =
+            split_train_validation_test(&items, &mut first_rng);
+        let (second_train, second_validation, second_test) =
+            split_train_validation_test(&items, &mut second_rng);
+
+        assert_eq!(first_train, second_train);
+        assert_eq!(first_validation, second_validation);
+        assert_eq!(first_test, second_test);
+        assert_eq!(first_train.len(), 80);
+        assert_eq!(first_validation.len(), 10);
+        assert_eq!(first_test.len(), 10);
+
+        let mut all = first_train;
+        all.extend(first_validation);
+        all.extend(first_test);
+        all.sort_unstable();
+        assert_eq!(all, items);
+    }
 
     #[test]
     fn test_model_capacity_validation() {
         assert!(ModelCapacity::default().validate().is_ok());
         let invalid = ModelCapacity {
-            n_heads: 3,
+            n_heads: 5,
             ..Default::default()
         };
         assert!(invalid.validate().is_err());

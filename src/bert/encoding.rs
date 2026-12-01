@@ -2,11 +2,12 @@
 //!
 //! This module owns the whitespace/punctuation pre-tokenizer, the fixed
 //! special-token IDs, and [`BertVocab`], which maps tokens to IDs and back.
-//! [`EncodingStrategy`] selects either whole-word lookup or a small BPE model
-//! learned from the training corpus. The MLM example uses BPE so inflected and
-//! rare words become combinations of known subword pieces instead of `[UNK]`.
+//! [`EncodingStrategy`] selects WordPiece (the BERT default), whole-word
+//! lookup, or a legacy BPE model. WordPiece merges are learned from the
+//! training corpus, so inflected and rare words become combinations of known
+//! subword pieces instead of `[UNK]`.
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// One English–Italian sentence pair, used to build the vocabulary and as
 /// training data.
@@ -45,8 +46,9 @@ pub const BERT_NUM_SPECIAL_TOKENS: usize = BERT_SPECIAL_TOKENS.len();
 
 /// End-of-word marker appended to each pre-token before BPE merging.
 ///
-/// It is part of subword pieces such as `gatto</w>` so the decoder can recover
-/// word boundaries. The standalone marker is not a valid MLM prediction target.
+/// It is part of subword pieces such as `gatto</w>` so [`BertVocab::decode`] can
+/// recover word boundaries. The standalone marker is not a valid MLM prediction
+/// target.
 pub const BPE_END_OF_WORD: &str = "</w>";
 
 /// Minimum training occurrences for a BPE piece to be an MLM target.
@@ -62,6 +64,10 @@ const BPE_MIN_MASK_FREQUENCY: usize = 50;
 pub enum EncodingStrategy {
     /// Look up each whitespace/punctuation token as one vocabulary entry.
     Word,
+    /// Split each pre-token into WordPiece subwords learned from the corpus.
+    ///
+    /// Continuation pieces are prefixed with `##`, as in BERT.
+    WordPiece,
     /// Split each pre-token into BPE pieces learned from the training corpus.
     Bpe,
 }
@@ -131,9 +137,9 @@ impl BertVocab {
 
     /// Builds a word-level vocabulary from an arbitrary collection of texts.
     ///
-    /// This is used by the spam detector, whose corpus has one text per record
-    /// rather than aligned sentence pairs. The ranking rules are identical to
-    /// [`BertVocab::build_with_strategy`] with [`EncodingStrategy::Word`].
+    /// The ranking rules are identical to [`BertVocab::build_with_strategy`]
+    /// with [`EncodingStrategy::Word`].
+    #[allow(dead_code)]
     pub fn build_from_texts<'a>(
         texts: impl IntoIterator<Item = &'a str>,
         max_size: usize,
@@ -151,6 +157,9 @@ impl BertVocab {
     ) -> Self {
         match strategy {
             EncodingStrategy::Word => Self::build_word_vocab(texts, max_size, min_frequency),
+            EncodingStrategy::WordPiece => {
+                Self::build_wordpiece_vocab(texts, max_size, min_frequency)
+            }
             EncodingStrategy::Bpe => Self::build_bpe_vocab(texts, max_size, min_frequency),
         }
     }
@@ -190,6 +199,147 @@ impl BertVocab {
             .collect();
 
         Self::from_parts(tokens, maskable, EncodingStrategy::Word, HashMap::new())
+    }
+
+    /// Trains WordPiece merges on the training texts.
+    ///
+    /// The algorithm greedily merges the most frequent adjacent pair, using
+    /// `##`-prefixed continuation symbols as BERT does. Pair counts are updated
+    /// incrementally so a 30k-piece vocabulary stays practical on a corpus
+    /// sample. Only the training split should be passed here.
+    fn build_wordpiece_vocab<'a>(
+        texts: impl IntoIterator<Item = &'a str>,
+        max_size: usize,
+        min_frequency: usize,
+    ) -> Self {
+        let max_size = max_size.max(BERT_NUM_SPECIAL_TOKENS);
+        let min_frequency = min_frequency.max(1);
+        let mut word_counts: HashMap<String, usize> = HashMap::new();
+
+        for sentence in texts {
+            for token in tokenize(sentence) {
+                if !BERT_SPECIAL_TOKENS.contains(&token.as_str()) {
+                    *word_counts.entry(token).or_default() += 1;
+                }
+            }
+        }
+        word_counts.retain(|_, count| *count >= min_frequency);
+
+        let mut alphabet: HashSet<String> = HashSet::new();
+        for word in word_counts.keys() {
+            for character in word.chars() {
+                let symbol = character.to_string();
+                alphabet.insert(symbol.clone());
+                alphabet.insert(format!("##{symbol}"));
+            }
+        }
+        let mut alphabet: Vec<String> = alphabet.into_iter().collect();
+        alphabet.sort();
+
+        let mut tokens = special_tokens();
+        for symbol in alphabet {
+            if tokens.len() >= max_size {
+                break;
+            }
+            tokens.push(symbol);
+        }
+
+        let mut words: Vec<(Vec<String>, usize)> = word_counts
+            .iter()
+            .map(|(word, count)| (wordpiece_symbols(word), *count))
+            .collect();
+        words.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+        let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
+        let mut pair_words: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        let mut heap: BinaryHeap<(usize, (String, String))> = BinaryHeap::new();
+
+        for (word_index, (symbols, count)) in words.iter().enumerate() {
+            for window in symbols.windows(2) {
+                let pair = (window[0].clone(), window[1].clone());
+                *pair_counts.entry(pair.clone()).or_default() += count;
+                pair_words.entry(pair).or_default().push(word_index);
+            }
+        }
+        for (pair, count) in &pair_counts {
+            heap.push((*count, pair.clone()));
+        }
+
+        let mut merged_pairs: HashSet<(String, String)> = HashSet::new();
+        while tokens.len() < max_size {
+            let Some((count, pair)) = heap.pop() else {
+                break;
+            };
+            if merged_pairs.contains(&pair)
+                || pair_counts.get(&pair).copied() != Some(count)
+                || count == 0
+            {
+                continue;
+            }
+
+            let merged = merged_wordpiece_token(&pair);
+            if tokens.contains(&merged) {
+                merged_pairs.insert(pair.clone());
+                pair_counts.remove(&pair);
+                pair_words.remove(&pair);
+                continue;
+            }
+            tokens.push(merged.clone());
+            merged_pairs.insert(pair.clone());
+
+            let affected = pair_words.remove(&pair).unwrap_or_default();
+            for word_index in affected {
+                let weight = words[word_index].1;
+                let old_symbols = words[word_index].0.clone();
+
+                for window in old_symbols.windows(2) {
+                    let neighbor = (window[0].clone(), window[1].clone());
+                    let occurrences = old_symbols
+                        .windows(2)
+                        .filter(|pair| pair[0] == neighbor.0 && pair[1] == neighbor.1)
+                        .count();
+                    let decrement = weight * occurrences;
+                    let updated = pair_counts.get_mut(&neighbor).map(|current| {
+                        *current = current.saturating_sub(decrement);
+                        *current
+                    });
+                    if let Some(updated) = updated {
+                        if let Some(indices) = pair_words.get_mut(&neighbor) {
+                            indices.retain(|&index| index != word_index);
+                        }
+                        heap.push((updated, neighbor.clone()));
+                        if updated == 0 {
+                            pair_counts.remove(&neighbor);
+                            pair_words.remove(&neighbor);
+                        }
+                    }
+                }
+
+                merge_wordpiece_pair(&mut words[word_index].0, &pair, &merged);
+                for window in words[word_index].0.windows(2) {
+                    let neighbor = (window[0].clone(), window[1].clone());
+                    let count = pair_counts.entry(neighbor.clone()).or_default();
+                    *count += weight;
+                    let updated = *count;
+                    pair_words
+                        .entry(neighbor.clone())
+                        .or_default()
+                        .push(word_index);
+                    heap.push((updated, neighbor));
+                }
+            }
+            pair_counts.remove(&pair);
+        }
+
+        let maskable = (0..tokens.len())
+            .map(|id| id >= BERT_NUM_SPECIAL_TOKENS)
+            .collect();
+        Self::from_parts(
+            tokens,
+            maskable,
+            EncodingStrategy::WordPiece,
+            HashMap::new(),
+        )
     }
 
     /// Trains BPE merges on the training texts, then fills the vocabulary with
@@ -249,13 +399,21 @@ impl BertVocab {
                 }
             }
 
-            let Some((pair, frequency)) = pair_counts.into_iter().max_by(
-                |(left_pair, left_count), (right_pair, right_count)| {
+            // A merge can collide with an existing character or special token.
+            // Skip those pairs and keep looking instead of stopping vocabulary
+            // growth early.
+            let Some((pair, frequency)) = pair_counts
+                .into_iter()
+                .filter(|(pair, _)| {
+                    let merged = format!("{}{}", pair.0, pair.1);
+                    !merges.contains_key(pair) && !tokens.contains(&merged)
+                })
+                .max_by(|(left_pair, left_count), (right_pair, right_count)| {
                     left_count
                         .cmp(right_count)
                         .then_with(|| right_pair.cmp(left_pair))
-                },
-            ) else {
+                })
+            else {
                 break;
             };
             if frequency == 0 {
@@ -263,9 +421,6 @@ impl BertVocab {
             }
 
             let merged = format!("{}{}", pair.0, pair.1);
-            if merges.contains_key(&pair) || tokens.contains(&merged) {
-                break;
-            }
             merges.insert(pair.clone(), merges.len());
             tokens.push(merged);
             for (symbols, _) in &mut words {
@@ -346,10 +501,11 @@ impl BertVocab {
 
     /// Returns whether an ID is a valid MLM prediction target.
     ///
-    /// Special tokens are always excluded. A BPE vocabulary also excludes the
-    /// word boundary, punctuation-only pieces, single characters, and pieces
-    /// below the frequency cutoff: they remain useful context but make poor
-    /// short-run prediction targets.
+    /// Special tokens are always excluded. WordPiece and word-level vocabularies
+    /// make every non-special piece a target, as BERT does. A legacy BPE
+    /// vocabulary also excludes the word boundary, punctuation-only pieces,
+    /// single characters, and pieces below the frequency cutoff: they remain
+    /// useful context but make poor short-run prediction targets.
     pub fn is_maskable(&self, id: usize) -> bool {
         self.maskable.get(id).copied().unwrap_or(false)
     }
@@ -358,6 +514,10 @@ impl BertVocab {
     pub fn encode_tokens(&self, tokens: &[String]) -> Vec<usize> {
         match self.strategy {
             EncodingStrategy::Word => tokens.iter().map(|token| self.id(token)).collect(),
+            EncodingStrategy::WordPiece => tokens
+                .iter()
+                .flat_map(|token| self.encode_wordpiece_word(token))
+                .collect(),
             EncodingStrategy::Bpe => tokens
                 .iter()
                 .flat_map(|token| self.encode_bpe_word(token))
@@ -369,8 +529,9 @@ impl BertVocab {
     /// each input word.
     ///
     /// With [`EncodingStrategy::Word`] every group contains one position. With
-    /// [`EncodingStrategy::Bpe`] a group contains all pieces of one word, which
-    /// lets the MLM example mask whole words instead of isolated subword pieces.
+    /// subword strategies a group contains all pieces of one word, which lets
+    /// callers map output positions back to their source words.
+    #[allow(dead_code)]
     pub fn encode_token_groups(&self, tokens: &[String]) -> Vec<Vec<usize>> {
         let mut groups = Vec::with_capacity(tokens.len());
         let mut next_position = 0;
@@ -378,6 +539,7 @@ impl BertVocab {
         for token in tokens {
             let length = match self.strategy {
                 EncodingStrategy::Word => 1,
+                EncodingStrategy::WordPiece => self.encode_wordpiece_word(token).len(),
                 EncodingStrategy::Bpe => self.encode_bpe_word(token).len(),
             };
             groups.push((next_position..next_position + length).collect());
@@ -395,6 +557,29 @@ impl BertVocab {
                 .map(|&id| self.token(id).unwrap_or("[UNK]"))
                 .collect::<Vec<_>>()
                 .join(" "),
+            EncodingStrategy::WordPiece => {
+                let mut text = String::new();
+                for &id in ids {
+                    let Some(token) = self.token(id) else {
+                        continue;
+                    };
+                    if BERT_SPECIAL_TOKENS.contains(&token) {
+                        if !text.is_empty() && !text.ends_with(' ') {
+                            text.push(' ');
+                        }
+                        text.push_str(token);
+                        text.push(' ');
+                    } else if let Some(continuation) = token.strip_prefix("##") {
+                        text.push_str(continuation);
+                    } else {
+                        if !text.is_empty() && !text.ends_with(' ') {
+                            text.push(' ');
+                        }
+                        text.push_str(token);
+                    }
+                }
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            }
             EncodingStrategy::Bpe => {
                 let mut text = String::new();
                 for &id in ids {
@@ -415,6 +600,38 @@ impl BertVocab {
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
             }
         }
+    }
+
+    /// Encodes one word with greedy longest-match WordPiece lookup.
+    fn encode_wordpiece_word(&self, word: &str) -> Vec<usize> {
+        let pieces = wordpiece_symbols(word);
+        let mut ids = Vec::with_capacity(pieces.len());
+        let mut position = 0;
+
+        while position < pieces.len() {
+            let mut best_end = None;
+            for end in (position + 1..=pieces.len()).rev() {
+                let token = wordpiece_token_from_symbols(&pieces[position..end]);
+                if self.index.contains_key(&token) {
+                    best_end = Some(end);
+                    break;
+                }
+            }
+
+            match best_end {
+                Some(end) => {
+                    let token = wordpiece_token_from_symbols(&pieces[position..end]);
+                    ids.push(self.id(&token));
+                    position = end;
+                }
+                None => {
+                    ids.push(BERT_UNK_TOKEN);
+                    position += 1;
+                }
+            }
+        }
+
+        ids
     }
 
     fn encode_bpe_word(&self, word: &str) -> Vec<usize> {
@@ -457,6 +674,56 @@ fn special_tokens() -> Vec<String> {
         .collect()
 }
 
+/// Splits a word into the initial symbol and `##`-prefixed continuation symbols.
+fn wordpiece_symbols(word: &str) -> Vec<String> {
+    let mut symbols = Vec::new();
+    for (index, character) in word.chars().enumerate() {
+        let symbol = character.to_string();
+        if index == 0 {
+            symbols.push(symbol);
+        } else {
+            symbols.push(format!("##{symbol}"));
+        }
+    }
+    symbols
+}
+
+/// Reconstructs a WordPiece vocabulary token from adjacent symbols.
+fn wordpiece_token_from_symbols(symbols: &[String]) -> String {
+    let mut token = symbols.first().cloned().unwrap_or_default();
+    for symbol in symbols.iter().skip(1) {
+        token.push_str(symbol.strip_prefix("##").unwrap_or(symbol));
+    }
+    token
+}
+
+/// Builds the vocabulary token produced by merging a pair of WordPiece symbols.
+fn merged_wordpiece_token(pair: &(String, String)) -> String {
+    let suffix = pair.1.strip_prefix("##").unwrap_or(&pair.1);
+    match pair.0.strip_prefix("##") {
+        Some(prefix) => format!("##{prefix}{suffix}"),
+        None => format!("{}{}", pair.0, suffix),
+    }
+}
+
+fn merge_wordpiece_pair(symbols: &mut Vec<String>, pair: &(String, String), merged: &str) {
+    let mut merged_symbols = Vec::with_capacity(symbols.len());
+    let mut position = 0;
+    while position < symbols.len() {
+        if position + 1 < symbols.len()
+            && symbols[position] == pair.0
+            && symbols[position + 1] == pair.1
+        {
+            merged_symbols.push(merged.to_string());
+            position += 2;
+        } else {
+            merged_symbols.push(symbols[position].clone());
+            position += 1;
+        }
+    }
+    *symbols = merged_symbols;
+}
+
 fn bpe_symbols(word: &str) -> Vec<String> {
     let mut symbols: Vec<String> = word
         .chars()
@@ -487,31 +754,4 @@ fn merge_bpe_pair(symbols: &mut Vec<String>, pair: &(String, String)) {
         }
     }
     *symbols = merged_symbols;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_encode_token_groups_track_bpe_words() {
-        let corpus: Vec<ParallelPair> = (0..20)
-            .map(|_| ParallelPair::new("stazione", "gatto"))
-            .collect();
-        let vocab = BertVocab::build_with_strategy(&corpus, 16, 1, EncodingStrategy::Bpe);
-        let words = tokenize("stazione gatto");
-        let groups = vocab.encode_token_groups(&words);
-        let encoded = vocab.encode_tokens(&words);
-        let total_pieces: usize = groups.iter().map(Vec::len).sum();
-        let mut expected_start = 0;
-        for group in &groups {
-            assert_eq!(group.first(), Some(&expected_start));
-            assert_eq!(group.last(), Some(&(expected_start + group.len() - 1)));
-            expected_start += group.len();
-        }
-
-        assert_eq!(groups.len(), words.len());
-        assert_eq!(total_pieces, encoded.len());
-        assert!(groups.iter().any(|group| group.len() > 1));
-    }
 }

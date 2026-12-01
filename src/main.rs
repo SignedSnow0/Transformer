@@ -3,19 +3,25 @@
 //! Usage:
 //!
 //! ```text
-//! cargo run --release -- [--cpu] [--spam] [--d-model N] [--d-ff N]
-//!                          [--n-heads N] [--layers N] [--max-len N]
-//!                          [--dropout P] [DATA_TSV] [STEPS]
+//! cargo run --release -- [--cpu] [--spam | --reverse] [--d-model N]
+//!                          [--d-ff N] [--n-heads N] [--layers N]
+//!                          [--max-len N] [--dropout P] [--lr P]
+//!                          [--seq-len N] [DATA_TSV] [STEPS]
 //! ```
 //!
 //! By default this runs the masked-language-model example on
 //! `data/eng-it-full.tsv` for 20,000 steps. With `--spam` it runs the SMS
-//! ham/spam classifier on `data/sms-spam-full.tsv` for 1,000 steps. Both
-//! examples default to `d_model=128`, `d_ff=256`, 4 heads, 2 layers,
-//! `max_len=64`, and `dropout=0.1`; `--max-len` must be at least four and
-//! `--n-heads` must divide `--d-model`. Corpora can be regenerated with
-//! `python scripts/prepare_datasets.py`; see `data/README.md`. The implementation
-//! of each example lives in `src/bert/examples/`.
+//! ham/spam classifier on `data/sms-spam-full.tsv` for 1,000 steps. With
+//! `--reverse` it trains the encoder on a synthetic fixed-length digit
+//! reversal task for 5,000 steps; that demo takes only `[STEPS]` as a
+//! positional argument and accepts `--seq-len`. The two corpus-backed examples
+//! default to BERT-base dimensions: `d_model=768`, `d_ff=3072`, 12 heads,
+//! 12 layers, `max_len=512`, and `dropout=0.1`. The reversal demo defaults to a
+//! small model (`d_model=64`, 2 layers) that trains quickly. For every demo,
+//! `--max-len` must be at least four and `--n-heads` must divide `--d-model`.
+//! The committed corpora and their provenance are described in
+//! `data/README.md`; no preprocessing step is required. The implementation of
+//! each example lives in `src/bert/examples/`.
 //!
 //! The tensor math runs on WebGPU when an adapter is available and falls back
 //! to the CPU backend otherwise. Pass `--cpu` to force the CPU.
@@ -25,25 +31,46 @@ mod bert;
 mod training;
 mod transformer;
 
-use bert::examples::{run_mlm, run_spam};
+use bert::examples::{run_mlm, run_reverse, run_spam};
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use numr::runtime::wgpu::{WgpuDevice, WgpuRuntime, is_wgpu_available};
 use std::env;
 use std::error::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Mlm,
+    Spam,
+    Reverse,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let spam_mode = env::args().any(|argument| argument == "--spam");
-    let force_cpu = env::args().any(|argument| argument == "--cpu");
+    let args: Vec<String> = env::args().collect();
+    let spam_mode = args.iter().any(|argument| argument == "--spam");
+    let reverse_mode = args.iter().any(|argument| argument == "--reverse");
+    if spam_mode && reverse_mode {
+        return Err("--spam and --reverse cannot be combined".into());
+    }
+    let mode = if spam_mode {
+        Mode::Spam
+    } else if reverse_mode {
+        Mode::Reverse
+    } else {
+        Mode::Mlm
+    };
+    let force_cpu = args.iter().any(|argument| argument == "--cpu");
     let use_wgpu = !force_cpu && is_wgpu_available();
 
     if !force_cpu && !use_wgpu {
         eprintln!("No WebGPU adapter found; falling back to the CPU backend.");
     }
 
-    match (spam_mode, use_wgpu) {
-        (true, true) => run_spam::<WgpuRuntime>(&WgpuDevice::new(0)),
-        (true, false) => run_spam::<CpuRuntime>(&CpuDevice::new()),
-        (false, true) => run_mlm::<WgpuRuntime>(&WgpuDevice::new(0)),
-        (false, false) => run_mlm::<CpuRuntime>(&CpuDevice::new()),
+    match (mode, use_wgpu) {
+        (Mode::Spam, true) => run_spam::<WgpuRuntime>(&WgpuDevice::new(0)),
+        (Mode::Spam, false) => run_spam::<CpuRuntime>(&CpuDevice::new()),
+        (Mode::Reverse, true) => run_reverse::<WgpuRuntime>(&WgpuDevice::new(0)),
+        (Mode::Reverse, false) => run_reverse::<CpuRuntime>(&CpuDevice::new()),
+        (Mode::Mlm, true) => run_mlm::<WgpuRuntime>(&WgpuDevice::new(0)),
+        (Mode::Mlm, false) => run_mlm::<CpuRuntime>(&CpuDevice::new()),
     }
 }

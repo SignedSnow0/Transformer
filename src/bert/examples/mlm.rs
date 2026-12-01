@@ -5,21 +5,22 @@
 //! objective is BERT's masked language model: a random subset of content tokens
 //! is replaced by `[MASK]`, a random token, or left unchanged, and the model is
 //! trained to recover the original tokens from bidirectional context. The demo
-//! uses the learned BPE [`EncodingStrategy`], so rare words are encoded as
-//! subword pieces rather than `[UNK]`; all pieces of a selected word are masked
-//! together.
+//! uses the learned WordPiece [`EncodingStrategy`], so rare words are encoded as
+//! `##`-prefixed subword pieces rather than `[UNK]`. Masking is applied per
+//! token, as in BERT, rather than to every piece of a word together.
+//! The corpus is deduplicated and split into train, validation, and test sets.
 //! Validation reports both top-1 and top-5 masked-token accuracy on a fixed,
-//! deterministically sampled subset of the held-out pairs so long runs stay
-//! practical.
-//! Tokenization and vocabulary lookup live in [`crate::bert::encoding`].
+//! deterministically sampled subset; checkpoint selection uses validation, and
+//! the test split is scored once at the end. Tokenization and vocabulary lookup
+//! live in [`crate::bert::encoding`].
 //!
-//! The default `data/eng-it-full.tsv` is generated from OPUS Tatoeba. See
-//! `data/README.md` for provenance and regeneration commands.
+//! The default `data/eng-it-full.tsv` is prepared from OPUS Tatoeba. See
+//! `data/README.md` for provenance.
 
 use super::{
-    Checkpoint, DEFAULT_MLM_DATA, DEFAULT_MLM_STEPS, EarlyStopping, ExampleArgs, MASK_PROBABILITY,
-    MLM_MAX_EVAL_EXAMPLES, MLM_VOCAB_CORPUS_PAIRS, MLM_VOCAB_SIZE, MLM_WARMUP_STEPS,
-    reservoir_sample, split_every_nth,
+    BERT_VOCAB_SIZE, Checkpoint, DEFAULT_MLM_DATA, DEFAULT_MLM_STEPS, EarlyStopping, ExampleArgs,
+    ExampleKind, MASK_PROBABILITY, MLM_MAX_EVAL_EXAMPLES, MLM_VOCAB_CORPUS_PAIRS, MLM_WARMUP_STEPS,
+    reservoir_sample, split_train_validation_test,
 };
 use crate::autograd::{Graph, NodeId};
 use crate::bert::Bert;
@@ -36,6 +37,7 @@ use numr::runtime::Runtime;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fs;
 use std::io;
@@ -104,6 +106,30 @@ pub fn parse_parallel_pairs(contents: &str) -> io::Result<Vec<ParallelPair>> {
     Ok(pairs)
 }
 
+/// Removes pairs whose English or Italian side was already seen.
+///
+/// Tatoeba contains multiple English translations for some Italian sentences.
+/// Keeping only the first pair for each sentence on either side prevents the
+/// same text from appearing in more than one split.
+fn deduplicate_pairs(pairs: Vec<ParallelPair>) -> (Vec<ParallelPair>, usize) {
+    let mut seen_english = HashSet::new();
+    let mut seen_italian = HashSet::new();
+    let mut unique = Vec::with_capacity(pairs.len());
+    let mut removed = 0;
+
+    for pair in pairs {
+        if seen_english.contains(&pair.english) || seen_italian.contains(&pair.italian) {
+            removed += 1;
+            continue;
+        }
+        seen_english.insert(pair.english.clone());
+        seen_italian.insert(pair.italian.clone());
+        unique.push(pair);
+    }
+
+    (unique, removed)
+}
+
 /// A masked-language-model training example.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BertExample {
@@ -123,11 +149,11 @@ pub struct BertExample {
 /// [CLS] English tokens [SEP] Italian tokens [SEP]
 /// ```
 ///
-/// Text is encoded with the vocabulary's [`EncodingStrategy`], so the same code
-/// works with whole words or BPE pieces. With BPE, every piece of a selected
-/// word is masked together so the objective predicts whole words rather than
-/// isolated fragments. At least one maskable word is always selected. Returns
-/// `None` if the pair contains none after truncation.
+/// Text is encoded with the vocabulary's [`EncodingStrategy`]. WordPiece and
+/// BPE split words into subword pieces, and each maskable token is selected
+/// independently with probability `mask_probability`. At least one maskable
+/// token is always selected. Returns `None` if the pair contains none after
+/// truncation.
 pub fn build_mlm_example(
     pair: &ParallelPair,
     vocab: &BertVocab,
@@ -160,16 +186,9 @@ pub fn build_mlm_example(
 
     let mut token_ids = Vec::with_capacity(english_len + italian_len + 3);
     let mut token_type_ids = Vec::with_capacity(english_len + italian_len + 3);
-    let mut word_groups: Vec<Vec<usize>> = Vec::new();
 
     token_ids.push(BERT_CLS_TOKEN);
     token_type_ids.push(0);
-    append_word_groups(
-        &mut word_groups,
-        &vocab.encode_token_groups(&pre_tokens_for_english),
-        english_len,
-        1,
-    );
     for &token in &english_tokens[..english_len] {
         token_ids.push(token);
         token_type_ids.push(0);
@@ -177,13 +196,6 @@ pub fn build_mlm_example(
     token_ids.push(BERT_SEP_TOKEN);
     token_type_ids.push(0);
 
-    let italian_offset = token_ids.len();
-    append_word_groups(
-        &mut word_groups,
-        &vocab.encode_token_groups(&pre_tokens_for_italian),
-        italian_len,
-        italian_offset,
-    );
     for &token in &italian_tokens[..italian_len] {
         token_ids.push(token);
         token_type_ids.push(1);
@@ -191,15 +203,10 @@ pub fn build_mlm_example(
     token_ids.push(BERT_SEP_TOKEN);
     token_type_ids.push(1);
 
-    let candidates: Vec<Vec<usize>> = word_groups
-        .into_iter()
-        .filter_map(|group| {
-            let maskable: Vec<usize> = group
-                .into_iter()
-                .filter(|&position| vocab.is_maskable(token_ids[position]))
-                .collect();
-            (!maskable.is_empty()).then_some(maskable)
-        })
+    let candidates: Vec<usize> = token_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(position, &token)| vocab.is_maskable(token).then_some(position))
         .collect();
     if candidates.is_empty() {
         return None;
@@ -211,15 +218,15 @@ pub fn build_mlm_example(
         0.15
     };
     let mut masked = Vec::new();
-    for group in &candidates {
+    for &position in &candidates {
         if rng.random::<f32>() < probability {
-            apply_word_mask(&mut token_ids, group, vocab.len(), rng, &mut masked);
+            apply_token_mask(&mut token_ids, position, vocab.len(), rng, &mut masked);
         }
     }
 
     if masked.is_empty() {
-        let group = &candidates[rng.random_range(0..candidates.len())];
-        apply_word_mask(&mut token_ids, group, vocab.len(), rng, &mut masked);
+        let position = candidates[rng.random_range(0..candidates.len())];
+        apply_token_mask(&mut token_ids, position, vocab.len(), rng, &mut masked);
     }
 
     Some(BertExample {
@@ -229,53 +236,28 @@ pub fn build_mlm_example(
     })
 }
 
-/// Translates per-word piece positions into sequence positions after truncation.
-fn append_word_groups(
-    groups: &mut Vec<Vec<usize>>,
-    encoded_groups: &[Vec<usize>],
-    kept_tokens: usize,
-    offset: usize,
-) {
-    for group in encoded_groups {
-        let kept: Vec<usize> = group
-            .iter()
-            .filter_map(|&position| (position < kept_tokens).then_some(offset + position))
-            .collect();
-        if !kept.is_empty() {
-            groups.push(kept);
-        }
-    }
-}
-
-/// Applies the same 80/10/10 masking decision to every piece of one word.
-fn apply_word_mask(
+/// Applies BERT's 80/10/10 rule to one token.
+fn apply_token_mask(
     token_ids: &mut [usize],
-    positions: &[usize],
+    position: usize,
     vocab_size: usize,
     rng: &mut impl RngExt,
     masked: &mut Vec<(usize, usize)>,
 ) {
+    let target = token_ids[position];
     let roll = rng.random::<f32>();
-    let replacement = if roll < 0.8 {
-        Some(BERT_MASK_TOKEN)
+    if roll < 0.8 {
+        token_ids[position] = BERT_MASK_TOKEN;
     } else if roll < 0.9 {
         let content_size = vocab_size.saturating_sub(BERT_NUM_SPECIAL_TOKENS);
-        Some(if content_size == 0 {
+        token_ids[position] = if content_size == 0 {
             BERT_UNK_TOKEN
         } else {
             BERT_NUM_SPECIAL_TOKENS + rng.random_range(0..content_size)
-        })
-    } else {
-        None
-    };
-
-    for &position in positions {
-        let target = token_ids[position];
-        if let Some(replacement) = replacement {
-            token_ids[position] = replacement;
-        }
-        masked.push((position, target));
+        };
     }
+
+    masked.push((position, target));
 }
 
 /// Training settings for BERT MLM.
@@ -285,7 +267,7 @@ pub struct BertTrainConfig {
     pub steps: usize,
     /// Print a progress line every this many steps. Zero disables progress.
     pub progress_interval: usize,
-    /// Probability of selecting a content word for masking.
+    /// Probability of selecting each maskable token for masking.
     pub mask_probability: f32,
     /// AdamW hyperparameters; the learning rate acts as the schedule's peak.
     pub optimizer: AdamWConfig,
@@ -363,8 +345,10 @@ pub struct BertTrainingHistory {
     pub evaluations: Vec<BertEvaluation>,
     /// Best evaluation by masked-token loss.
     pub best_evaluation: Option<BertEvaluation>,
-    /// Held-out evaluation of the parameters left in the graph.
+    /// Final validation evaluation of the parameters left in the graph.
     pub final_evaluation: Option<BertEvaluation>,
+    /// Final evaluation on the untouched test split.
+    pub final_test_evaluation: Option<BertEvaluation>,
     /// Number of optimizer steps actually run.
     pub steps_run: usize,
     /// Whether early stopping ended training before `steps`.
@@ -399,8 +383,10 @@ pub struct BertTrainingSet<'a> {
     pub vocab: &'a BertVocab,
     /// Sentence pairs sampled for training.
     pub train_pairs: &'a [ParallelPair],
-    /// Fixed masked examples used for evaluation.
+    /// Fixed masked examples used for validation and checkpoint selection.
     pub eval_examples: &'a [BertExample],
+    /// Fixed masked examples used once for the final test report.
+    pub test_examples: &'a [BertExample],
 }
 
 /// Trains `model` with masked-language modeling on English–Italian pairs.
@@ -411,14 +397,15 @@ pub struct BertTrainingSet<'a> {
 /// fresh pair and a fresh mask, so a sentence can be reused with different
 /// masked tokens instead of being seen only once.
 ///
-/// Evaluation runs at step zero, at every `validation_interval`, and at the
+/// Validation runs at step zero, at every `validation_interval`, and at the
 /// final step. Improvements are checkpointed on the device; if early stopping
 /// fires or `restore_best` is enabled, the best parameters are put back into the
-/// graph before the final evaluation.
+/// graph before the final validation and test evaluations. The test split is
+/// scored once, after checkpoint selection.
 ///
 /// # Errors
 ///
-/// Returns an error if the corpus or evaluation set is empty, if the
+/// Returns an error if the corpus, validation set, or test set is empty, if the
 /// configuration is invalid, or if a forward, backward, or optimizer operation
 /// fails.
 pub fn train_bert<R>(
@@ -439,11 +426,14 @@ where
     if data.eval_examples.is_empty() {
         return invalid("eval_examples", "must not be empty");
     }
+    if data.test_examples.is_empty() {
+        return invalid("test_examples", "must not be empty");
+    }
     config.validate()?;
 
     let parameters = model.parameters();
     let base_len = parameter_prefix_len(&parameters);
-    graph.truncate(base_len)?;
+    graph.truncate(base_len);
 
     let mut optimizer = AdamW::<R>::new(config.optimizer, &parameters)?;
     let mut history = BertTrainingHistory::default();
@@ -500,7 +490,7 @@ where
             masked_loss_and_gradient(graph, output.logits, &example, model.vocab_size(), device)?;
         graph.backward_with_grad(output.logits, gradient)?;
         optimizer.step(graph)?;
-        graph.truncate(base_len)?;
+        graph.truncate(base_len);
         step_losses.push(loss);
         last_step = step;
 
@@ -546,7 +536,7 @@ where
         && let Some(checkpoint) = best_checkpoint.as_ref()
     {
         checkpoint.restore(graph, &parameters)?;
-        graph.truncate(base_len)?;
+        graph.truncate(base_len);
     }
 
     history.final_evaluation = Some(evaluate_bert(
@@ -554,6 +544,13 @@ where
         device,
         model,
         data.eval_examples,
+        final_step,
+    )?);
+    history.final_test_evaluation = Some(evaluate_bert(
+        graph,
+        device,
+        model,
+        data.test_examples,
         final_step,
     )?);
 
@@ -674,7 +671,7 @@ where
         });
 
         masked_tokens += batch.count;
-        graph.truncate(base_len)?;
+        graph.truncate(base_len);
     }
 
     let total_loss = total_loss.expect("examples are non-empty").to_vec::<f32>()[0];
@@ -743,7 +740,7 @@ where
         })
         .collect();
 
-    graph.truncate(base_len)?;
+    graph.truncate(base_len);
     Ok(predictions)
 }
 
@@ -906,7 +903,7 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
 {
-    let arguments = ExampleArgs::parse()?;
+    let arguments = ExampleArgs::parse(ExampleKind::MaskedLanguageModel)?;
     let data_path = arguments
         .data_path
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MLM_DATA));
@@ -915,22 +912,35 @@ where
     let max_len = capacity.max_len;
 
     let pairs = load_parallel_pairs(&data_path)?;
-    let (training_pairs, evaluation_pairs) = split_every_nth(&pairs, 10);
+    let (pairs, duplicates_removed) = deduplicate_pairs(pairs);
+    let mut split_rng = StdRng::seed_from_u64(23);
+    let (training_pairs, validation_pairs, test_pairs) =
+        split_train_validation_test(&pairs, &mut split_rng);
 
-    // Train BPE merges only on the training split so evaluation text cannot
-    // leak into the vocabulary. Rare evaluation words are composed from known
-    // subword pieces instead of collapsing to `[UNK]`.
-    // BPE training is quadratic in the number of merges, so learn merges from a
-    // deterministic subset of the training split instead of all 215k pairs.
+    // Learn WordPiece merges only on the training split so validation and test
+    // text cannot leak into the vocabulary. Rare evaluation words are composed
+    // from known subword pieces instead of collapsing to `[UNK]`.
+    // A deterministic subset keeps vocabulary training practical on the full
+    // corpus while still providing enough material for a 30k-piece vocabulary.
     let vocab_rng = &mut StdRng::seed_from_u64(21);
     let vocab_pairs = reservoir_sample(&training_pairs, MLM_VOCAB_CORPUS_PAIRS, vocab_rng);
-    let vocab =
-        BertVocab::build_with_strategy(&vocab_pairs, MLM_VOCAB_SIZE, 1, EncodingStrategy::Bpe);
+    let vocab = BertVocab::build_with_strategy(
+        &vocab_pairs,
+        BERT_VOCAB_SIZE,
+        1,
+        EncodingStrategy::WordPiece,
+    );
     let mut graph = Graph::<R>::new();
     let model = Bert::new(&mut graph, device, capacity.bert_config(vocab.len()))?;
 
     let mut eval_rng = StdRng::seed_from_u64(101);
-    let all_evaluation_examples: Vec<BertExample> = evaluation_pairs
+    let all_validation_examples: Vec<BertExample> = validation_pairs
+        .iter()
+        .filter_map(|pair| {
+            build_mlm_example(pair, &vocab, max_len, MASK_PROBABILITY, &mut eval_rng)
+        })
+        .collect();
+    let all_test_examples: Vec<BertExample> = test_pairs
         .iter()
         .filter_map(|pair| {
             build_mlm_example(pair, &vocab, max_len, MASK_PROBABILITY, &mut eval_rng)
@@ -938,12 +948,14 @@ where
         .collect();
 
     // Validation runs many times during training, so a fixed deterministic
-    // subset is much cheaper than re-scoring every held-out pair. The full
-    // held-out split is still visible to the sample display below.
-    let evaluation_examples = sample_evaluation_examples(&all_evaluation_examples, &mut eval_rng);
+    // subset is much cheaper than re-scoring every held-out pair. The test set
+    // is scored once at the end with the same fixed subset size.
+    let validation_examples = sample_evaluation_examples(&all_validation_examples, &mut eval_rng);
+    let test_examples = sample_evaluation_examples(&all_test_examples, &mut eval_rng);
 
     let encoding_name = match vocab.strategy() {
         EncodingStrategy::Word => "word",
+        EncodingStrategy::WordPiece => "wordpiece",
         EncodingStrategy::Bpe => "bpe",
     };
     let validation_interval = steps.div_ceil(20).max(1);
@@ -954,24 +966,35 @@ where
     println!("  corpus:            {}", data_path.display());
     println!("  steps:             {}", steps);
     println!(
-        "  pairs:             {} ({} train / {} evaluation)",
+        "  pairs:             {} ({} duplicates removed; {} train / {} validation / {} test)",
         pairs.len(),
+        duplicates_removed,
         training_pairs.len(),
-        evaluation_pairs.len()
+        validation_pairs.len(),
+        test_pairs.len()
     );
     println!(
-        "  vocabulary:        {} tokens (BPE from {} training pairs)",
+        "  vocabulary:        {} tokens (WordPiece from {} training pairs)",
         vocab.len(),
         vocab_pairs.len()
     );
     println!(
-        "  evaluation masks:  {} tokens in {} examples (sampled from {})",
-        evaluation_examples
+        "  validation masks:  {} tokens in {} examples (sampled from {})",
+        validation_examples
             .iter()
             .map(|example| example.masked.len())
             .sum::<usize>(),
-        evaluation_examples.len(),
-        all_evaluation_examples.len()
+        validation_examples.len(),
+        all_validation_examples.len()
+    );
+    println!(
+        "  test masks:        {} tokens in {} examples (sampled from {})",
+        test_examples
+            .iter()
+            .map(|example| example.masked.len())
+            .sum::<usize>(),
+        test_examples.len(),
+        all_test_examples.len()
     );
     println!(
         "  model:             {} layers, d_model={}, d_ff={}, {} heads, max_len={}, dropout={:.2}",
@@ -992,7 +1015,8 @@ where
         BertTrainingSet {
             vocab: &vocab,
             train_pairs: &training_pairs,
-            eval_examples: &evaluation_examples,
+            eval_examples: &validation_examples,
+            test_examples: &test_examples,
         },
         &BertTrainConfig {
             steps,
@@ -1013,7 +1037,9 @@ where
         &mut rng,
     )?;
 
-    if let Some(evaluation) = history.final_evaluation {
+    if let (Some(validation), Some(test)) =
+        (history.final_evaluation, history.final_test_evaluation)
+    {
         let mean_training_loss = if history.losses.is_empty() {
             f32::NAN
         } else {
@@ -1022,24 +1048,13 @@ where
 
         println!();
         println!(
-            "Final result (step {} of {}):",
-            evaluation.step, history.steps_run
+            "Training summary: {} steps run; best validation checkpoint at step {}.",
+            history.steps_run, validation.step
         );
         println!(
             "  training loss:   {:.4} (mean), {:.4} (last step)",
             mean_training_loss,
             history.final_loss().unwrap_or(f32::NAN)
-        );
-        println!("  evaluation loss: {:.4}", evaluation.loss);
-        println!(
-            "  masked accuracy: {:.1}% ({} tokens)",
-            evaluation.masked_accuracy * 100.0,
-            evaluation.masked_tokens
-        );
-        println!(
-            "  top-5 accuracy:  {:.1}% ({} tokens)",
-            evaluation.top5_accuracy * 100.0,
-            evaluation.masked_tokens
         );
         if let Some(best) = history.best_evaluation {
             println!("  best validation: {:.4} at step {}", best.loss, best.step);
@@ -1047,18 +1062,45 @@ where
         if history.stopped_early {
             println!("  early stopping ended training before the requested steps");
         }
+
+        println!();
+        println!("Validation (used for checkpoint selection):");
+        println!("  loss:            {:.4}", validation.loss);
+        println!(
+            "  masked accuracy: {:.1}% ({} tokens)",
+            validation.masked_accuracy * 100.0,
+            validation.masked_tokens
+        );
+        println!(
+            "  top-5 accuracy:  {:.1}% ({} tokens)",
+            validation.top5_accuracy * 100.0,
+            validation.masked_tokens
+        );
+
+        println!();
+        println!("Test (held out; evaluated once):");
+        println!("  loss:            {:.4}", test.loss);
+        println!(
+            "  masked accuracy: {:.1}% ({} tokens)",
+            test.masked_accuracy * 100.0,
+            test.masked_tokens
+        );
+        println!(
+            "  top-5 accuracy:  {:.1}% ({} tokens)",
+            test.top5_accuracy * 100.0,
+            test.masked_tokens
+        );
     }
 
     // Pick fresh held-out sentences for the sample display on every run. The
-    // validation metric above uses its own fixed subset, so this does not make
-    // the reported accuracy nondeterministic.
+    // metrics above use their own fixed subsets, so this does not make the
+    // reported accuracy nondeterministic.
     let sample_seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos() as u64)
         ^ u64::from(std::process::id());
     let mut display_rng = StdRng::seed_from_u64(sample_seed);
-    let display_examples =
-        reservoir_sample(&all_evaluation_examples, DISPLAY_EXAMPLES, &mut display_rng);
+    let display_examples = reservoir_sample(&all_test_examples, DISPLAY_EXAMPLES, &mut display_rng);
     print_examples(&mut graph, device, &model, &vocab, &display_examples)?;
     Ok(())
 }
@@ -1142,6 +1184,27 @@ mod tests {
     }
 
     #[test]
+    fn test_deduplicate_pairs_removes_reused_sentences() {
+        let duplicated = vec![
+            ParallelPair::new("Hello", "Ciao"),
+            ParallelPair::new("Hello", "Salve"),
+            ParallelPair::new("Bye", "Ciao"),
+            ParallelPair::new("Bye", "Arrivederci"),
+        ];
+
+        let (unique, removed) = deduplicate_pairs(duplicated);
+
+        assert_eq!(removed, 2);
+        assert_eq!(
+            unique,
+            vec![
+                ParallelPair::new("Hello", "Ciao"),
+                ParallelPair::new("Bye", "Arrivederci"),
+            ]
+        );
+    }
+
+    #[test]
     fn test_build_mlm_example_layout() {
         let corpus = pairs();
         let vocab = BertVocab::build_with_strategy(&corpus, 32, 1, EncodingStrategy::Word);
@@ -1181,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bpe_masking_covers_whole_word() {
+    fn test_bpe_masking_selects_all_maskable_pieces() {
         let corpus: Vec<ParallelPair> = (0..60)
             .map(|_| ParallelPair::new("stazione", "gatto"))
             .collect();
@@ -1208,7 +1271,7 @@ mod tests {
             maskable_positions
                 .iter()
                 .all(|&position| example.masked.iter().any(|&(masked, _)| masked == position)),
-            "every maskable piece of a selected word must be masked: {maskable_positions:?}"
+            "every maskable piece must be selected when mask_probability is 1.0: {maskable_positions:?}"
         );
     }
 
@@ -1282,6 +1345,7 @@ mod tests {
                 vocab: &vocab,
                 train_pairs: &corpus,
                 eval_examples: &eval_examples,
+                test_examples: &eval_examples,
             },
             &BertTrainConfig {
                 steps: 100,
@@ -1348,6 +1412,7 @@ mod tests {
                 vocab: &vocab,
                 train_pairs: &corpus,
                 eval_examples: &eval_examples,
+                test_examples: &eval_examples,
             },
             &BertTrainConfig {
                 steps: 2,
@@ -1378,6 +1443,7 @@ mod tests {
         assert!(final_evaluation.top5_accuracy >= final_evaluation.masked_accuracy);
         assert!(final_evaluation.top5_accuracy <= 1.0);
         assert!(final_evaluation.masked_tokens > 0);
+        assert!(history.final_test_evaluation.is_some());
 
         let after: Vec<Vec<f32>> = parameters
             .iter()

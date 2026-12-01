@@ -1,25 +1,15 @@
-//! Transformer building blocks backed by the local autograd graph.
+//! BERT encoder building blocks backed by the local autograd graph.
 //!
-//! This module implements encoder and decoder components for transformer architectures,
+//! This module implements the reusable components used by the BERT examples,
 //! operating on sequence-major tensors with shape `[sequence_length, model_dimension]`.
-//! The encoder layers are shared with the BERT demos; the decoder, vocabulary
-//! projection, and teacher-forced wrapper are retained for unit tests.
 //! The implementation features:
 //!
 //! - Learned token embeddings
-//! - Fixed sinusoidal positional encoding
-//! - Multi-head attention with a configurable number of heads
+//! - Multi-head self-attention with a configurable number of heads
 //! - Encoder block with bidirectional self-attention and feed-forward networks
-//! - Decoder block with causal self-attention, cross-attention, and feed-forward networks
-//! - Vocabulary projection for teacher-forced logits
-//! - Pre-LayerNorm residual blocks
+//! - Post-LayerNorm residual blocks, as in BERT and Vaswani et al. (2017)
+//! - Training-only dropout on residual branches and attention weights
 mod embedding;
-#[cfg(test)]
-mod model;
-#[cfg(test)]
-mod output;
-#[cfg(test)]
-mod positional;
 
 pub use embedding::TokenEmbedding;
 
@@ -42,10 +32,7 @@ static INIT_RNG: Mutex<Option<StdRng>> = Mutex::new(None);
 /// Each of the `n_heads` heads projects into a `d_head = d_model / n_heads`
 /// subspace, computes scaled dot-product attention independently, and the
 /// head outputs are concatenated along the feature dimension and projected by
-/// `w_o`.
-///
-/// Pass `key_value = None` for self-attention, or `Some(encoder_output)` for
-/// cross-attention. Set `causal = true` for decoder self-attention.
+/// `w_o`. Attention is bidirectional, as required by BERT.
 ///
 /// # Parameters
 ///
@@ -88,6 +75,12 @@ impl MultiHeadAttention {
         R: Runtime<DType = DType>,
         R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
     {
+        if n_heads == 0 || !d_model.is_multiple_of(n_heads) {
+            return Err(Error::InvalidArgument {
+                arg: "n_heads",
+                reason: format!("must be greater than zero and divide d_model ({d_model})"),
+            });
+        }
         let d_head = d_model / n_heads;
         let mut w_q = Vec::with_capacity(n_heads);
         let mut b_q = Vec::with_capacity(n_heads);
@@ -140,58 +133,62 @@ impl MultiHeadAttention {
         })
     }
 
-    /// Applies multi-head attention.
+    /// Applies multi-head attention without dropout.
     ///
-    /// # Arguments
-    ///
-    /// * `graph` - Autograd graph to build computation in
-    /// * `device` - Device (used for temporary tensors)
-    /// * `query` - Query input with shape `[seq_len, d_model]`
-    /// * `key_value` - Optional key/value input with shape `[kv_len, d_model]`.
-    ///   `None` uses `query` for self-attention.
-    /// * `causal` - Whether to apply a causal mask to the attention scores
-    ///
-    /// # Returns
-    ///
-    /// Node ID of the output tensor with shape `[seq_len, d_model]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if causal masking is requested with different query
-    /// and key/value sequence lengths, or if a tensor operation fails.
+    /// Training code should call [`Self::forward_with_dropout`].
+    #[cfg(test)]
     pub fn forward<R>(
         &self,
         graph: &mut autograd::Graph<R>,
         device: &R::Device,
         query: autograd::NodeId,
-        key_value: Option<autograd::NodeId>,
-        causal: bool,
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
         R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
     {
-        let key_value = key_value.unwrap_or(query);
+        let mut unused_rng = StdRng::seed_from_u64(0);
+        self.forward_with_dropout(graph, device, query, 0.0, false, &mut unused_rng)
+    }
 
+    /// Applies multi-head self-attention with optional dropout on the attention
+    /// probabilities.
+    ///
+    /// `rng` is only sampled when `training` is true, so evaluation is
+    /// deterministic. BERT applies dropout to the attention distribution as
+    /// well as to residual branches in its encoder.
+    pub fn forward_with_dropout<R>(
+        &self,
+        graph: &mut autograd::Graph<R>,
+        device: &R::Device,
+        query: autograd::NodeId,
+        dropout_probability: f32,
+        training: bool,
+        rng: &mut impl RngExt,
+    ) -> Result<autograd::NodeId>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    {
         let scale = 1.0 / (self.d_head as f32).sqrt();
         let scale_node = graph.variable(Tensor::from_slice(&[scale], &[1], device)?)?;
 
         let mut heads = Vec::with_capacity(self.n_heads);
         for head in 0..self.n_heads {
             let q = linear(graph, query, self.w_q[head], self.b_q[head])?;
-            let k = linear(graph, key_value, self.w_k[head], self.b_k[head])?;
-            let v = linear(graph, key_value, self.w_v[head], self.b_v[head])?;
+            let k = linear(graph, query, self.w_k[head], self.b_k[head])?;
+            let v = linear(graph, query, self.w_v[head], self.b_v[head])?;
 
             let k_t = graph.transpose(k)?;
             let raw_scores = graph.matmul(q, k_t)?;
             let scaled_scores = graph.mul(raw_scores, scale_node)?;
-            let masked_scores = if causal {
-                graph.causal_mask(scaled_scores)?
-            } else {
-                scaled_scores
-            };
 
-            let attn_probs = graph.softmax(masked_scores)?;
+            let attn_probs = graph.softmax(scaled_scores)?;
+            let attn_probs = if training {
+                graph.dropout(attn_probs, dropout_probability, rng)?
+            } else {
+                attn_probs
+            };
             heads.push(graph.matmul(attn_probs, v)?);
         }
 
@@ -218,21 +215,21 @@ impl MultiHeadAttention {
     }
 }
 
-/// Encoder layer for transformer architecture.
+/// BERT encoder layer.
 ///
 /// The encoder implements multi-head bidirectional self-attention followed by
-/// a position-wise feed-forward network. Both sub-layers use Pre-LayerNorm
-/// with residual connections:
+/// a position-wise feed-forward network. Both sub-layers use Post-LayerNorm
+/// with residual connections, matching Vaswani et al. (2017):
 ///
 /// ```text
-/// x1 = x  + MHA(LayerNorm(x))
-/// x2 = x1 + FFN(LayerNorm(x1))
+/// x1 = LayerNorm(x + Dropout(MHA(x)))
+/// x2 = LayerNorm(x1 + Dropout(FFN(x1)))
 /// ```
 ///
 /// # Parameters
 ///
 /// - Multi-head self-attention
-/// - Layer norms: `gamma_1`, `beta_1` (pre-attention), `gamma_2`, `beta_2` (pre-FFN)
+/// - Layer norms: `gamma_1`, `beta_1` (post-attention), `gamma_2`, `beta_2` (post-FFN)
 /// - FFN projections: `w_1`, `b_1`, `w_2`, `b_2`
 ///
 /// All weights are initialized using Kaiming normal initialization,
@@ -326,10 +323,10 @@ impl Encoder {
     ///
     /// # Computation
     ///
-    /// 1. Pre-LayerNorm, then bidirectional multi-head self-attention
-    /// 2. Residual connection
-    /// 3. Pre-LayerNorm, then position-wise FFN: Linear -> GELU -> Linear
-    /// 4. Residual connection
+    /// 1. Bidirectional multi-head self-attention
+    /// 2. Optional dropout, residual connection, then LayerNorm
+    /// 3. Position-wise FFN: Linear -> GELU -> Linear
+    /// 4. Optional dropout, residual connection, then LayerNorm
     #[allow(dead_code)]
     pub fn forward<R>(
         &self,
@@ -345,7 +342,8 @@ impl Encoder {
         self.forward_with_dropout(graph, device, x, 0.0, false, &mut unused_rng)
     }
 
-    /// Forward pass with optional dropout on the residual branches.
+    /// Forward pass with optional dropout on attention weights and residual
+    /// branches.
     ///
     /// `rng` is only sampled when `training` is true and `dropout_probability`
     /// is greater than zero, so evaluation passes are deterministic.
@@ -362,17 +360,18 @@ impl Encoder {
         R: Runtime<DType = DType>,
         R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
     {
-        let attn_input = graph.layer_norm(x, self.gamma_1, self.beta_1, LAYER_NORM_EPS)?;
-        let attn_out = self.attn.forward(graph, device, attn_input, None, false)?;
+        let attn_out =
+            self.attn
+                .forward_with_dropout(graph, device, x, dropout_probability, training, rng)?;
         let attn_out = if training {
             graph.dropout(attn_out, dropout_probability, rng)?
         } else {
             attn_out
         };
         let x_1 = graph.sum(x, attn_out)?;
+        let x_1 = graph.layer_norm(x_1, self.gamma_1, self.beta_1, LAYER_NORM_EPS)?;
 
-        let ffn_input = graph.layer_norm(x_1, self.gamma_2, self.beta_2, LAYER_NORM_EPS)?;
-        let ffn_hidden = linear(graph, ffn_input, self.w_1, self.b_1)?;
+        let ffn_hidden = linear(graph, x_1, self.w_1, self.b_1)?;
         let ffn_activated = graph.gelu(ffn_hidden)?;
         let ffn_out = linear(graph, ffn_activated, self.w_2, self.b_2)?;
         let ffn_out = if training {
@@ -380,8 +379,9 @@ impl Encoder {
         } else {
             ffn_out
         };
+        let x_2 = graph.sum(x_1, ffn_out)?;
 
-        graph.sum(x_1, ffn_out)
+        graph.layer_norm(x_2, self.gamma_2, self.beta_2, LAYER_NORM_EPS)
     }
 
     /// Returns the node IDs of every trainable parameter in this layer.
@@ -398,164 +398,6 @@ impl Encoder {
             self.beta_2,
         ]);
         params
-    }
-}
-
-/// Decoder layer for transformer architecture.
-///
-/// The decoder implements causal multi-head self-attention, cross-attention
-/// with encoder outputs, and a position-wise feed-forward network. All
-/// sub-layers use Pre-LayerNorm with residual connections:
-///
-/// ```text
-/// x1 = x  + CausalMHA(LayerNorm(x))
-/// x2 = x1 + CrossMHA(LayerNorm(x1), enc_output)
-/// x3 = x2 + FFN(LayerNorm(x2))
-/// ```
-///
-/// # Parameters
-///
-/// - Causal self-attention
-/// - Cross-attention over encoder outputs
-/// - Layer norms: `gamma_1`, `beta_1` (pre-self-attention),
-///   `gamma_2`, `beta_2` (pre-cross-attention), `gamma_3`, `beta_3` (pre-FFN)
-/// - FFN: `w_1`, `b_1`, `w_2`, `b_2`
-#[cfg(test)]
-pub struct Decoder {
-    pub self_attn: MultiHeadAttention,
-    pub cross_attn: MultiHeadAttention,
-    pub gamma_1: autograd::NodeId,
-    pub beta_1: autograd::NodeId,
-
-    pub gamma_2: autograd::NodeId,
-    pub beta_2: autograd::NodeId,
-
-    pub w_1: autograd::NodeId,
-    pub b_1: autograd::NodeId,
-    pub w_2: autograd::NodeId,
-    pub b_2: autograd::NodeId,
-    pub gamma_3: autograd::NodeId,
-    pub beta_3: autograd::NodeId,
-}
-
-#[cfg(test)]
-impl Decoder {
-    /// Creates a new decoder layer with initialized parameters.
-    ///
-    /// # Arguments
-    ///
-    /// * `graph` - Autograd graph to register parameters in
-    /// * `device` - Device for tensor allocation
-    /// * `d_model` - Model dimension (embedding size)
-    /// * `d_ff` - Feed-forward hidden dimension
-    /// * `n_heads` - Number of attention heads; must divide `d_model`
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the attention configuration is invalid or tensor
-    /// allocation fails.
-    pub fn new<R>(
-        graph: &mut autograd::Graph<R>,
-        device: &R::Device,
-        d_model: usize,
-        d_ff: usize,
-        n_heads: usize,
-    ) -> Result<Self>
-    where
-        R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
-    {
-        let self_attn = MultiHeadAttention::new(graph, device, d_model, n_heads)?;
-        let cross_attn = MultiHeadAttention::new(graph, device, d_model, n_heads)?;
-
-        let gamma_1 = graph.variable(Tensor::ones(&[1, d_model], DType::F32, device)?)?;
-        let beta_1 = graph.variable(Tensor::zeros(&[1, d_model], DType::F32, device)?)?;
-        let gamma_2 = graph.variable(Tensor::ones(&[1, d_model], DType::F32, device)?)?;
-        let beta_2 = graph.variable(Tensor::zeros(&[1, d_model], DType::F32, device)?)?;
-
-        let w_1 = graph.variable(Tensor::from_slice(
-            &kaiming_init(d_model * d_ff, d_model),
-            &[d_model, d_ff],
-            device,
-        )?)?;
-        let b_1 = graph.variable(Tensor::zeros(&[1, d_ff], DType::F32, device)?)?;
-
-        let w_2 = graph.variable(Tensor::from_slice(
-            &kaiming_init(d_ff * d_model, d_ff),
-            &[d_ff, d_model],
-            device,
-        )?)?;
-        let b_2 = graph.variable(Tensor::zeros(&[1, d_model], DType::F32, device)?)?;
-
-        let gamma_3 = graph.variable(Tensor::ones(&[1, d_model], DType::F32, device)?)?;
-        let beta_3 = graph.variable(Tensor::zeros(&[1, d_model], DType::F32, device)?)?;
-
-        Ok(Self {
-            self_attn,
-            cross_attn,
-            gamma_1,
-            beta_1,
-            gamma_2,
-            beta_2,
-            w_1,
-            b_1,
-            w_2,
-            b_2,
-            gamma_3,
-            beta_3,
-        })
-    }
-
-    /// Forward pass through the decoder layer.
-    ///
-    /// # Arguments
-    ///
-    /// * `graph` - Autograd graph to build computation in
-    /// * `device` - Device (used for temporary tensors)
-    /// * `x` - Decoder input node ID with shape `[seq_len, d_model]`
-    /// * `enc_output` - Encoder output node ID with shape `[enc_len, d_model]`
-    ///
-    /// # Returns
-    ///
-    /// Node ID of output tensor with shape `[seq_len, d_model]`
-    ///
-    /// # Computation
-    ///
-    /// 1. Pre-LayerNorm, then causal multi-head self-attention
-    /// 2. Residual connection
-    /// 3. Pre-LayerNorm, then cross-attention with encoder outputs
-    /// 4. Residual connection
-    /// 5. Pre-LayerNorm, then position-wise FFN: Linear -> ReLU -> Linear
-    /// 6. Residual connection
-    pub fn forward<R>(
-        &self,
-        graph: &mut autograd::Graph<R>,
-        device: &R::Device,
-        x: autograd::NodeId,
-        enc_output: autograd::NodeId,
-    ) -> Result<autograd::NodeId>
-    where
-        R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
-    {
-        let self_attn_input = graph.layer_norm(x, self.gamma_1, self.beta_1, LAYER_NORM_EPS)?;
-        let self_attn_out = self
-            .self_attn
-            .forward(graph, device, self_attn_input, None, true)?;
-        let x_1 = graph.sum(x, self_attn_out)?;
-
-        let cross_attn_input = graph.layer_norm(x_1, self.gamma_2, self.beta_2, LAYER_NORM_EPS)?;
-        let cross_attn_out =
-            self.cross_attn
-                .forward(graph, device, cross_attn_input, Some(enc_output), false)?;
-        let x_2 = graph.sum(x_1, cross_attn_out)?;
-
-        let ffn_input = graph.layer_norm(x_2, self.gamma_3, self.beta_3, LAYER_NORM_EPS)?;
-        let ffn_hidden = linear(graph, ffn_input, self.w_1, self.b_1)?;
-        let ffn_activated = graph.gelu(ffn_hidden)?;
-        let ffn_out = linear(graph, ffn_activated, self.w_2, self.b_2)?;
-
-        graph.sum(x_2, ffn_out)
     }
 }
 
@@ -576,7 +418,7 @@ where
 
 /// Generates zero-mean normal initialization values with the given standard
 /// deviation using the Box-Muller transform.
-fn normal_init(size: usize, std: f32) -> Vec<f32> {
+pub(crate) fn normal_init(size: usize, std: f32) -> Vec<f32> {
     let mut guard = INIT_RNG
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -624,86 +466,9 @@ mod tests {
 
         let attn = MultiHeadAttention::new(&mut graph, &device, d_model, n_heads)?;
         let input = graph.variable(Tensor::zeros(&[seq_len, d_model], DType::F32, &device)?)?;
-        let out = attn.forward(&mut graph, &device, input, None, false)?;
+        let out = attn.forward(&mut graph, &device, input)?;
 
         assert_eq!(graph.nodes[out].data.shape(), &[seq_len, d_model]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_mha_cross_attention_shape() -> Result<()> {
-        let (device, mut graph) = setup();
-        let d_model = 8;
-        let n_heads = 2;
-        let query_len = 2;
-        let key_value_len = 5;
-
-        let attn = MultiHeadAttention::new(&mut graph, &device, d_model, n_heads)?;
-        let query = graph.variable(Tensor::zeros(&[query_len, d_model], DType::F32, &device)?)?;
-        let key_value = graph.variable(Tensor::zeros(
-            &[key_value_len, d_model],
-            DType::F32,
-            &device,
-        )?)?;
-        let out = attn.forward(&mut graph, &device, query, Some(key_value), false)?;
-
-        assert_eq!(graph.nodes[out].data.shape(), &[query_len, d_model]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_mha_causal_property() -> Result<()> {
-        let (device, mut graph) = setup();
-        let d_model = 8;
-        let n_heads = 2;
-        let seq_len = 3;
-
-        let attn = MultiHeadAttention::new(&mut graph, &device, d_model, n_heads)?;
-        let input_data: Vec<f32> = (0..(seq_len * d_model))
-            .map(|i| (i + 1) as f32 * 0.1)
-            .collect();
-        let mut changed_data = input_data.clone();
-        for value in changed_data.iter_mut().skip((seq_len - 1) * d_model) {
-            *value += 1.0;
-        }
-
-        let unchanged = graph.variable(Tensor::from_slice(
-            &input_data,
-            &[seq_len, d_model],
-            &device,
-        )?)?;
-        let changed = graph.variable(Tensor::from_slice(
-            &changed_data,
-            &[seq_len, d_model],
-            &device,
-        )?)?;
-
-        let out_unchanged = attn.forward(&mut graph, &device, unchanged, None, true)?;
-        let out_changed = attn.forward(&mut graph, &device, changed, None, true)?;
-
-        let unchanged_values = graph.nodes[out_unchanged].data.to_vec::<f32>();
-        let changed_values = graph.nodes[out_changed].data.to_vec::<f32>();
-
-        for row in 0..(seq_len - 1) {
-            for column in 0..d_model {
-                let index = row * d_model + column;
-                assert!(
-                    (unchanged_values[index] - changed_values[index]).abs() < 1e-6,
-                    "causal leak at row {} column {}",
-                    row,
-                    column
-                );
-            }
-        }
-
-        let last_row_start = (seq_len - 1) * d_model;
-        assert!(
-            (last_row_start..(seq_len * d_model))
-                .any(|i| (unchanged_values[i] - changed_values[i]).abs() > 1e-6),
-            "changing the last token should change its output"
-        );
 
         Ok(())
     }
@@ -724,7 +489,7 @@ mod tests {
             &[seq_len, d_model],
             &device,
         )?)?;
-        let out = attn.forward(&mut graph, &device, input, None, true)?;
+        let out = attn.forward(&mut graph, &device, input)?;
 
         let target_data: Vec<f32> = (0..(seq_len * d_model))
             .map(|i| (i + 1) as f32 * 0.05)
@@ -775,24 +540,6 @@ mod tests {
         let encoder = Encoder::new(&mut graph, &device, d_model, d_ff, n_heads)?;
         let input = graph.variable(Tensor::zeros(&[seq_len, d_model], DType::F32, &device)?)?;
         let out = encoder.forward(&mut graph, &device, input)?;
-
-        assert_eq!(graph.nodes[out].data.shape(), &[seq_len, d_model]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_decoder_forward_shape() -> Result<()> {
-        let (device, mut graph) = setup();
-        let d_model = 8;
-        let d_ff = 32;
-        let n_heads = 2;
-        let seq_len = 4;
-
-        let decoder = Decoder::new(&mut graph, &device, d_model, d_ff, n_heads)?;
-        let x = graph.variable(Tensor::zeros(&[seq_len, d_model], DType::F32, &device)?)?;
-        let enc = graph.variable(Tensor::zeros(&[seq_len, d_model], DType::F32, &device)?)?;
-        let out = decoder.forward(&mut graph, &device, x, enc)?;
 
         assert_eq!(graph.nodes[out].data.shape(), &[seq_len, d_model]);
 
@@ -853,51 +600,6 @@ mod tests {
             graph.nodes[encoder.attn.b_q[0]].grad.shape(),
             &[1, d_model / n_heads]
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_decoder_backward_grads() -> Result<()> {
-        let (device, mut graph) = setup();
-        let d_model = 8;
-        let d_ff = 32;
-        let n_heads = 2;
-        let seq_len = 4;
-
-        let decoder = Decoder::new(&mut graph, &device, d_model, d_ff, n_heads)?;
-        let x_data: Vec<f32> = (0..(seq_len * d_model))
-            .map(|i| (i + 1) as f32 * 0.1)
-            .collect();
-        let x = graph.variable(Tensor::from_slice(&x_data, &[seq_len, d_model], &device)?)?;
-        let enc_data: Vec<f32> = (0..(seq_len * d_model))
-            .map(|i| (i + 1) as f32 * 0.2)
-            .collect();
-        let enc = graph.variable(Tensor::from_slice(&enc_data, &[seq_len, d_model], &device)?)?;
-        let out = decoder.forward(&mut graph, &device, x, enc)?;
-
-        let loss = graph.mul(out, out)?;
-
-        graph.backward_with_grad(
-            loss,
-            Tensor::ones(&[seq_len, d_model], DType::F32, &device)?,
-        )?;
-
-        let params = [
-            ("w_v_self_0", decoder.self_attn.w_v[0]),
-            ("w_o_self", decoder.self_attn.w_o),
-            ("w_v_cross_0", decoder.cross_attn.w_v[0]),
-            ("w_o_cross", decoder.cross_attn.w_o),
-            ("w_1", decoder.w_1),
-            ("gamma_1", decoder.gamma_1),
-        ];
-        for (name, param) in params {
-            let grad = &graph.nodes[param].grad;
-            let grad_vec = grad.to_vec::<f32>();
-            let max_g = grad_vec.iter().map(|g| g.abs()).fold(0.0f32, f32::max);
-            println!("{}: max abs grad = {}", name, max_g);
-            assert!(max_g > 1e-8, "No grad for {}", name);
-        }
 
         Ok(())
     }

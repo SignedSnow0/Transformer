@@ -25,13 +25,8 @@ pub enum Operation {
     Mul(NodeId, NodeId),
     /// Matrix multiplication: `x_ij = a_ik * b_kj`.
     MatMul(NodeId, NodeId),
-    /// Causal masking: `x_ij = a_ij` if `j <= i`, else `-inf`.
-    CausalMask(NodeId),
     /// Softmax over the final tensor dimension.
     SoftMax(NodeId),
-    /// ReLU activation: `x_i = max(0, x_i)`.
-    #[allow(dead_code)]
-    Relu(NodeId),
     /// GELU activation using the tanh approximation.
     Gelu(NodeId),
     /// Inverted dropout with a stored, scaled mask node.
@@ -176,36 +171,6 @@ where
         Ok(self.nodes.len() - 1)
     }
 
-    /// Applies a causal attention mask to a matrix.
-    ///
-    /// Values in the strict upper triangle are replaced with `-inf`; the
-    /// diagonal and lower triangle are preserved.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the input is not 2-D or a tensor operation fails.
-    pub fn causal_mask(&mut self, a: NodeId) -> Result<NodeId> {
-        let node_a = &self.nodes[a];
-        let offset = triangular_mask(
-            node_a.data.shape(),
-            0.0,
-            f32::NEG_INFINITY,
-            node_a.data.device(),
-        )?;
-        let data = node_a.data.add(&offset)?;
-
-        let grad = Tensor::zeros(data.shape(), data.dtype(), data.device())?;
-
-        let node = Node {
-            data,
-            grad,
-            op: Some(Operation::CausalMask(a)),
-        };
-
-        self.nodes.push(node);
-        Ok(self.nodes.len() - 1)
-    }
-
     /// Applies softmax along the final dimension of a node.
     ///
     /// # Errors
@@ -221,28 +186,6 @@ where
             data,
             grad,
             op: Some(Operation::SoftMax(a)),
-        };
-
-        self.nodes.push(node);
-        Ok(self.nodes.len() - 1)
-    }
-
-    /// Applies the ReLU activation function to a node.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the underlying tensor operation fails.
-    #[allow(dead_code)]
-    pub fn relu(&mut self, a: NodeId) -> Result<NodeId> {
-        let node_a = &self.nodes[a];
-        let data = node_a.data.relu()?;
-
-        let grad = Tensor::zeros(data.shape(), data.dtype(), data.device())?;
-
-        let node = Node {
-            data,
-            grad,
-            op: Some(Operation::Relu(a)),
         };
 
         self.nodes.push(node);
@@ -459,14 +402,15 @@ where
     /// softmax cross-entropy loss whose gradient with respect to the logits is
     /// `(softmax(logits) - one_hot(target)) / num_tokens`.
     ///
-    /// The supplied seed becomes the output node's gradient, and gradients
+    /// The supplied seed is assigned directly to the output node, and gradients
     /// flowing backward from it are accumulated in upstream nodes. Use a fresh
-    /// graph for each independent backward pass.
+    /// graph for each independent backward pass. The caller is responsible for
+    /// supplying a seed with the shape and dtype expected by the downstream
+    /// derivative operations.
     ///
     /// # Errors
     ///
-    /// Returns an error if `seed_grad` does not have the same shape and dtype
-    /// as the output node, or if a derivative operation fails.
+    /// Returns an error if a derivative operation fails.
     pub fn backward_with_grad(&mut self, output: NodeId, seed_grad: Tensor<R>) -> Result<()> {
         self.nodes[output].grad = seed_grad;
 
@@ -507,33 +451,12 @@ where
                         self.nodes[a].grad = self.nodes[a].grad.add(&grad_a)?;
                         self.nodes[b].grad = self.nodes[b].grad.add(&grad_b)?;
                     }
-                    Operation::CausalMask(a) => {
-                        let node_a = &self.nodes[a];
-                        let keep =
-                            triangular_mask(node_a.data.shape(), 1.0, 0.0, node_a.data.device())?;
-                        let masked_grad = node_grad.mul(&keep)?;
-
-                        self.nodes[a].grad = self.nodes[a].grad.add(&masked_grad)?;
-                    }
                     Operation::SoftMax(a) => {
                         let softmax_output = &self.nodes[i].data;
                         let last_dim = softmax_output.shape().len() - 1;
 
                         let sum_dy_y = softmax_output.mul(&node_grad)?.sum(&[last_dim], true)?;
                         let grad_input = softmax_output.mul(&node_grad.sub(&sum_dy_y)?)?;
-
-                        self.nodes[a].grad = self.nodes[a].grad.add(&grad_input)?;
-                    }
-                    Operation::Relu(a) => {
-                        let node_a = &self.nodes[a];
-                        let zeros = Tensor::zeros(
-                            node_a.data.shape(),
-                            node_a.data.dtype(),
-                            node_a.data.device(),
-                        )?;
-
-                        let relu_mask = node_a.data.gt(&zeros)?;
-                        let grad_input = node_grad.mul(&relu_mask)?;
 
                         self.nodes[a].grad = self.nodes[a].grad.add(&grad_input)?;
                     }
@@ -643,13 +566,10 @@ where
     /// the parameter count frees the intermediates from the previous step while
     /// preserving parameter values and their accumulated gradients.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if `len` is greater than the current node count, or if
-    /// a retained node refers to a node that would be removed.
-    pub fn truncate(&mut self, len: usize) -> Result<()> {
+    /// The caller must ensure that no retained node refers to a removed node;
+    /// this method does not inspect graph edges.
+    pub fn truncate(&mut self, len: usize) {
         self.nodes.truncate(len);
-        Ok(())
     }
 }
 
@@ -682,28 +602,6 @@ where
     }
 
     Ok(reduced)
-}
-
-/// Builds a 2-D mask with `lower` on the diagonal/lower triangle and `upper`
-/// in the strict upper triangle.
-///
-/// The mask is materialized as an `f32` tensor so the same code works on every
-/// backend: CPU `masked_fill` expects `u8` masks while the WebGPU implementation
-/// only accepts `u32`, but ordinary arithmetic on `f32` is portable.
-fn triangular_mask<R>(
-    shape: &[usize],
-    lower: f32,
-    upper: f32,
-    device: &R::Device,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-{
-    let mask: Vec<f32> = (0..shape[0])
-        .flat_map(|row| (0..shape[1]).map(move |column| if column > row { upper } else { lower }))
-        .collect();
-
-    Tensor::from_slice(&mask, shape, device)
 }
 
 #[cfg(test)]
@@ -802,37 +700,6 @@ mod tests {
     }
 
     #[test]
-    fn test_op_causal_mask() -> Result<()> {
-        let (device, mut graph) = setup();
-
-        // Input 2x2 matrix: [[1.0, 2.0], [3.0, 4.0]]
-        let a = graph.variable(Tensor::from_slice(
-            &[1.0_f32, 2.0, 3.0, 4.0],
-            &[2, 2],
-            &device,
-        )?)?;
-        let out = graph.causal_mask(a)?;
-
-        graph.backward_with_grad(out, Tensor::ones(&[2, 2], DType::F32, &device)?)?;
-
-        let out_vec = graph.nodes[out].data.to_vec::<f32>();
-
-        // Upper triangle element (0, 1) should be -inf
-        assert_eq!(out_vec[0], 1.0);
-        assert!(out_vec[1].is_infinite() && out_vec[1].is_sign_negative());
-        assert_eq!(out_vec[2], 3.0);
-        assert_eq!(out_vec[3], 4.0);
-
-        // Backward: Gradient for masked position (0, 1) must be zeroed out
-        assert_eq!(
-            graph.nodes[a].grad.to_vec::<f32>(),
-            vec![1.0, 0.0, 1.0, 1.0]
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn test_op_softmax() -> Result<()> {
         let (device, mut graph) = setup();
 
@@ -849,35 +716,6 @@ mod tests {
         // sum(dL/dY * Y) = 1*0.5 + 1*0.5 = 1.0
         // dL/dX_i = Y_i * (dL/dY_i - 1.0) = 0.5 * (1.0 - 1.0) = 0.0
         assert_eq!(graph.nodes[a].grad.to_vec::<f32>(), vec![0.0, 0.0]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_op_relu() -> Result<()> {
-        let (device, mut graph) = setup();
-
-        // Input 1x4 row: [[-1.0, 0.0, 1.0, 2.0]]
-        let a = graph.variable(Tensor::from_slice(
-            &[-1.0_f32, 0.0, 1.0, 2.0],
-            &[1, 4],
-            &device,
-        )?)?;
-        let out = graph.relu(a)?;
-
-        graph.backward_with_grad(out, Tensor::ones(&[1, 4], DType::F32, &device)?)?;
-
-        // Forward: ReLU([-1, 0, 1, 2]) = [0, 0, 1, 2]
-        assert_eq!(
-            graph.nodes[out].data.to_vec::<f32>(),
-            vec![0.0, 0.0, 1.0, 2.0]
-        );
-
-        // Backward: Gradient should be zero for negative and zero inputs
-        assert_eq!(
-            graph.nodes[a].grad.to_vec::<f32>(),
-            vec![0.0, 0.0, 1.0, 1.0]
-        );
 
         Ok(())
     }
@@ -982,7 +820,7 @@ mod tests {
         graph.backward_with_grad(out, Tensor::ones(&[2], DType::F32, &device)?)?;
 
         assert!(graph.nodes.len() > parameter_count);
-        graph.truncate(parameter_count)?;
+        graph.truncate(parameter_count);
 
         assert_eq!(graph.nodes.len(), parameter_count);
         assert_eq!(graph.nodes[a].data.to_vec::<f32>(), vec![1.0, 2.0]);
@@ -1084,98 +922,6 @@ mod tests {
             graph.nodes[table].grad.to_vec::<f32>(),
             vec![2.0, 2.0, 0.0, 0.0, 1.0, 1.0]
         );
-        Ok(())
-    }
-
-    // =========================================================================
-    // 2. END-TO-END TRANSFORMER CAUSAL SELF-ATTENTION TEST
-    // =========================================================================
-
-    #[test]
-    fn test_transformer_causal_self_attention() -> Result<()> {
-        let (device, mut graph) = setup();
-
-        // Sequence length L = 2, Key/Value dimension d_k = 2
-
-        // Queries (Q) [2, 2]
-        let q = graph.variable(Tensor::from_slice(
-            &[1.0_f32, 0.0, 0.0, 1.0],
-            &[2, 2],
-            &device,
-        )?)?;
-
-        // Keys Transposed (K_T) [2, 2]
-        let k_t = graph.variable(Tensor::from_slice(
-            &[1.0_f32, 0.0, 0.0, 1.0],
-            &[2, 2],
-            &device,
-        )?)?;
-
-        // Values (V) [2, 2]
-        let v = graph.variable(Tensor::from_slice(
-            &[10.0_f32, 20.0, 30.0, 40.0],
-            &[2, 2],
-            &device,
-        )?)?;
-
-        // --- TRANSFORMER PIPELINE ---
-        // 1. Raw Scores: S = Q . K^T
-        let raw_scores = graph.matmul(q, k_t)?;
-
-        // 2. Causal Masking: Upper-triangle set to -inf
-        let masked_scores = graph.causal_mask(raw_scores)?;
-
-        // 3. Attention Weights: Softmax across sequence dimension
-        let attn_weights = graph.softmax(masked_scores)?;
-
-        // 4. Output Projection: O = Attention . V
-        let output = graph.matmul(attn_weights, v)?;
-
-        // --- BACKWARD PASS ---
-        graph.backward_with_grad(output, Tensor::ones(&[2, 2], DType::F32, &device)?)?;
-
-        // --- VERIFICATIONS ---
-        let attn_probs = graph.nodes[attn_weights].data.to_vec::<f32>();
-
-        // Causal Property Check:
-        // Row 0 can only attend to position 0 -> Attn[0] = [1.0, 0.0]
-        assert!((attn_probs[0] - 1.0).abs() < 1e-5);
-        assert!((attn_probs[1] - 0.0).abs() < 1e-5);
-
-        // Attention probabilities per row must sum to 1.0
-        let row1_sum = attn_probs[2] + attn_probs[3];
-        assert!((row1_sum - 1.0).abs() < 1e-5);
-
-        // Output Verification:
-        // Row 0 output must equal V[0] = [10.0, 20.0] because it only attends to position 0
-        let out_vec = graph.nodes[output].data.to_vec::<f32>();
-        assert!((out_vec[0] - 10.0).abs() < 1e-5);
-        assert!((out_vec[1] - 20.0).abs() < 1e-5);
-
-        // Backward Pass Gradient Flow Check:
-        // Ensure non-zero gradients flowed all the way back to Q, K_T, and V
-        assert!(
-            graph.nodes[q]
-                .grad
-                .to_vec::<f32>()
-                .iter()
-                .any(|&g| g != 0.0)
-        );
-        assert!(
-            graph.nodes[k_t]
-                .grad
-                .to_vec::<f32>()
-                .iter()
-                .any(|&g| g != 0.0)
-        );
-        assert!(
-            graph.nodes[v]
-                .grad
-                .to_vec::<f32>()
-                .iter()
-                .any(|&g| g != 0.0)
-        );
-
         Ok(())
     }
 }

@@ -10,23 +10,19 @@
 //! - optional weight tying between the token embedding table and the MLM
 //!   output projection.
 //!
-//! This implementation deliberately reuses the project's existing
-//! [`Encoder`] blocks and autograd primitives. It is therefore a compact
-//! educational BERT rather than an exact reproduction of the paper:
+//! The model reuses the project's autograd primitives and follows the paper's
+//! post-LayerNorm encoder blocks. The feed-forward networks and MLM head use a
+//! tanh-approximated GELU. Dropout is applied after the embedding LayerNorm,
+//! to attention weights, residual branches, and the MLM dense head while
+//! training, and is disabled automatically for evaluation.
 //!
-//! - the encoder blocks use the project's pre-LayerNorm residual structure,
-//!   while the original BERT uses post-LayerNorm blocks,
-//! - the feed-forward networks and MLM head use a tanh-approximated GELU,
-//! - dropout is applied to residual branches and the MLM dense head while
-//!   training, and disabled automatically for evaluation,
-//! - next-sentence prediction is not implemented; training uses MLM only.
-//!
-//! BERT is encoder-only. It is useful for masked-token prediction and for
-//! producing contextual representations, not for autoregressive translation.
-//! [`encoding::EncodingStrategy`] provides both word-level and learned BPE
-//! vocabularies; the MLM example uses BPE. Task-specific data loaders, heads,
-//! and training loops live in [`examples`], while this module contains only the
-//! reusable model.
+//! BERT is encoder-only. It is useful for masked-token prediction, per-position
+//! classification, and producing contextual representations, not for
+//! autoregressive translation. [`encoding::EncodingStrategy`] provides
+//! WordPiece, word-level, and legacy BPE vocabularies; the corpus-backed demos
+//! use WordPiece, and the synthetic reversal demo uses word-level digit
+//! tokens. Task-specific data loaders, heads, and training loops live in
+//! [`examples`], while this module contains only the reusable model.
 
 pub mod encoding;
 pub mod examples;
@@ -192,6 +188,34 @@ impl BertEmbeddings {
         let combined = graph.sum(token_and_position, token_type)?;
 
         graph.layer_norm(combined, self.gamma, self.beta, BERT_LAYER_NORM_EPS)
+    }
+
+    /// Applies the embedding stack with optional dropout after LayerNorm.
+    ///
+    /// The original BERT implementation normalizes the sum of the token,
+    /// position, and segment embeddings with LayerNorm and then applies
+    /// dropout; this block does the same, once, before the encoder layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_dropout<R>(
+        &self,
+        graph: &mut Graph<R>,
+        device: &R::Device,
+        token_ids: &[usize],
+        token_type_ids: &[usize],
+        dropout_probability: f32,
+        training: bool,
+        rng: &mut impl RngExt,
+    ) -> Result<autograd::NodeId>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    {
+        let normalized = self.forward(graph, device, token_ids, token_type_ids)?;
+        if training {
+            graph.dropout(normalized, dropout_probability, rng)
+        } else {
+            Ok(normalized)
+        }
     }
 
     /// Returns the trainable embedding parameters.
@@ -466,9 +490,15 @@ impl Bert {
         R: Runtime<DType = DType>,
         R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
     {
-        let mut hidden = self
-            .embeddings
-            .forward(graph, device, token_ids, token_type_ids)?;
+        let mut hidden = self.embeddings.forward_with_dropout(
+            graph,
+            device,
+            token_ids,
+            token_type_ids,
+            self.config.dropout,
+            training,
+            rng,
+        )?;
 
         for layer in &self.layers {
             hidden = layer.forward_with_dropout(

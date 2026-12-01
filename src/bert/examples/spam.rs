@@ -3,7 +3,12 @@
 //! This file contains the labelled TSV loader, two-class `[CLS]` head, training
 //! loop, evaluation, predictions, and the [`run_spam`] entry point used by the
 //! binary. The head is a small linear layer registered immediately after the
-//! BERT parameters, so one AdamW instance updates the whole model.
+//! BERT parameters, so one AdamW instance updates the whole model. Training
+//! uses inverse-frequency class weights because the corpus is too imbalanced
+//! for plain cross-entropy, then selects the spam-probability threshold on the
+//! validation split so weighted training does not turn every message into spam.
+//! Checkpoint selection also uses validation ROC AUC; the test split is scored
+//! once with the validation threshold.
 //!
 //! As in the masked-language-model example, the loss and its logit gradient are
 //! computed with device tensor operations. A training step reads back no tensor
@@ -14,14 +19,16 @@
 //! `data/README.md` for provenance.
 
 use super::{
-    Checkpoint, DEFAULT_SPAM_DATA, DEFAULT_SPAM_STEPS, EarlyStopping, ExampleArgs,
-    reservoir_sample, split_every_nth,
+    BERT_VOCAB_SIZE, Checkpoint, DEFAULT_SPAM_DATA, DEFAULT_SPAM_STEPS, EarlyStopping, ExampleArgs,
+    ExampleKind, reservoir_sample, split_train_validation_test,
 };
 use crate::autograd::{Graph, NodeId};
 use crate::bert::Bert;
-use crate::bert::encoding::{BERT_CLS_TOKEN, BERT_SEP_TOKEN, BertVocab, tokenize};
+use crate::bert::encoding::{
+    BERT_CLS_TOKEN, BERT_SEP_TOKEN, BertVocab, EncodingStrategy, tokenize,
+};
 use crate::training::{AdamW, AdamWConfig, LRSchedule};
-use crate::transformer::{kaiming_init, linear};
+use crate::transformer::{linear, normal_init};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
 use numr::ops::{CompareOps, ScalarOps, TensorOps};
@@ -30,6 +37,7 @@ use numr::runtime::Runtime;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fs;
 use std::io;
@@ -130,6 +138,26 @@ pub fn parse_spam_records(contents: &str) -> io::Result<Vec<SpamRecord>> {
     Ok(records)
 }
 
+/// Removes repeated message texts, keeping the first label for each text.
+///
+/// The SMS collection contains duplicated messages. Deduplicating before the
+/// split prevents the same text from appearing in both training and evaluation.
+fn deduplicate_records(records: Vec<SpamRecord>) -> (Vec<SpamRecord>, usize) {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(records.len());
+    let mut removed = 0;
+
+    for record in records {
+        if !seen.insert(record.text.clone()) {
+            removed += 1;
+            continue;
+        }
+        unique.push(record);
+    }
+
+    (unique, removed)
+}
+
 /// Encodes a message as `[CLS] tokens [SEP]`, truncating to `max_len`.
 fn encode_record(
     record: &SpamRecord,
@@ -145,8 +173,12 @@ fn encode_record(
     let mut token_type_ids = Vec::with_capacity(max_content + 2);
     token_ids.push(BERT_CLS_TOKEN);
     token_type_ids.push(0);
-    for token in tokenize(&record.text).into_iter().take(max_content) {
-        token_ids.push(vocab.id(&token));
+    for token in vocab
+        .encode_tokens(&tokenize(&record.text))
+        .into_iter()
+        .take(max_content)
+    {
+        token_ids.push(token);
         token_type_ids.push(0);
     }
     token_ids.push(BERT_SEP_TOKEN);
@@ -172,8 +204,13 @@ impl SpamHead {
         R: Runtime<DType = DType>,
         R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
     {
+        // BERT fine-tuning initializes a new task head from N(0, 0.02). The
+        // encoder's final LayerNorm gives `[CLS]` a norm of roughly
+        // `sqrt(d_model)`, so the resulting logits start near zero without the
+        // much larger Kaiming scale that saturates softmax at base width.
+        let std = 0.02;
         let weight = graph.variable(Tensor::from_slice(
-            &kaiming_init(d_model * SPAM_CLASSES, d_model),
+            &normal_init(d_model * SPAM_CLASSES, std),
             &[d_model, SPAM_CLASSES],
             device,
         )?)?;
@@ -252,7 +289,7 @@ impl Default for SpamTrainConfig {
             steps: DEFAULT_SPAM_STEPS,
             progress_interval: 0,
             optimizer: AdamWConfig {
-                learning_rate: 1e-3,
+                learning_rate: 1e-4,
                 weight_decay: 0.01,
                 ..AdamWConfig::default()
             },
@@ -261,7 +298,7 @@ impl Default for SpamTrainConfig {
                 min_lr_ratio: 0.1,
             },
             validation_interval,
-            patience: 4,
+            patience: 10,
             min_delta: 1e-4,
             restore_best: true,
         }
@@ -282,9 +319,15 @@ impl SpamTrainConfig {
 pub struct SpamEvaluation {
     /// Optimizer step at which evaluation ran.
     pub step: usize,
-    /// Mean cross-entropy over the evaluation records.
+    /// Mean unweighted cross-entropy over the evaluation records.
     pub loss: f32,
-    /// Fraction of records classified correctly.
+    /// Mean inverse-frequency-weighted cross-entropy used for training.
+    pub weighted_loss: f32,
+    /// Spam probability threshold used for the reported metrics.
+    pub threshold: f32,
+    /// ROC area under the curve, computed from probabilities before thresholding.
+    pub auc: f32,
+    /// Fraction of records classified correctly at `threshold`.
     pub accuracy: f32,
     /// Number of evaluation records.
     pub examples: usize,
@@ -317,10 +360,12 @@ pub struct SpamHistory {
     pub learning_rates: Vec<f32>,
     /// Evaluation at step zero and every validation point.
     pub evaluations: Vec<SpamEvaluation>,
-    /// Best evaluation by held-out loss.
+    /// Best evaluation by threshold-independent validation ROC AUC.
     pub best_evaluation: Option<SpamEvaluation>,
-    /// Held-out evaluation of the parameters left in the graph.
+    /// Final validation evaluation of the parameters left in the graph.
     pub final_evaluation: Option<SpamEvaluation>,
+    /// Final test evaluation at the threshold selected on validation.
+    pub final_test_evaluation: Option<SpamEvaluation>,
     /// Number of optimizer steps actually run.
     pub steps_run: usize,
     /// Whether early stopping ended training before `steps`.
@@ -351,8 +396,10 @@ pub struct SpamTrainingSet<'a> {
     pub vocab: &'a BertVocab,
     /// Labelled messages used for training.
     pub train_records: &'a [SpamRecord],
-    /// Held-out labelled messages used for final evaluation.
-    pub eval_records: &'a [SpamRecord],
+    /// Held-out labelled messages used for checkpoint and threshold selection.
+    pub validation_records: &'a [SpamRecord],
+    /// Labelled messages used once for the final test report.
+    pub test_records: &'a [SpamRecord],
     /// Maximum sequence length, including `[CLS]` and `[SEP]`.
     pub max_len: usize,
 }
@@ -367,20 +414,45 @@ pub struct SpamEvaluationSet<'a> {
     pub max_len: usize,
 }
 
-/// Trains the BERT encoder and spam head with two-class cross-entropy.
+/// Returns inverse-frequency class weights normalized to average one.
+#[allow(dead_code)]
+fn inverse_frequency_weights(records: &[SpamRecord]) -> [f32; SPAM_CLASSES] {
+    let ham_count = records
+        .iter()
+        .filter(|record| record.label == HAM)
+        .count()
+        .max(1);
+    let spam_count = records
+        .iter()
+        .filter(|record| record.label == SPAM)
+        .count()
+        .max(1);
+    let total_count = ham_count + spam_count;
+    [
+        total_count as f32 / (SPAM_CLASSES as f32 * ham_count as f32),
+        total_count as f32 / (SPAM_CLASSES as f32 * spam_count as f32),
+    ]
+}
+
+/// Trains the BERT encoder and spam head with inverse-frequency-weighted
+/// two-class cross-entropy.
 ///
 /// The graph is assumed to contain `model` and `head` parameters when training
 /// starts. Per-step forward intermediates are removed with
 /// [`Graph::truncate`](crate::autograd::Graph::truncate); only aggregate losses
 /// and metrics are copied back to the host.
 ///
-/// Evaluation runs at step zero, at every `validation_interval`, and at the
-/// final step. The lowest-loss parameters can be restored before returning.
+/// Validation runs at step zero, at every `validation_interval`, and at the
+/// final step. Each validation pass selects the spam-probability threshold that
+/// maximizes validation F1, but checkpoints by threshold-independent ROC AUC.
+/// After restoring the best checkpoint, the test split is scored once with the
+/// validation threshold; the test data never influences checkpoint or threshold
+/// selection.
 ///
 /// # Errors
 ///
-/// Returns an error if the corpus or configuration is invalid, or if a tensor
-/// operation fails.
+/// Returns an error if the corpus, validation set, or test set is invalid, or
+/// if a tensor operation fails.
 pub fn train_spam<R>(
     graph: &mut Graph<R>,
     device: &R::Device,
@@ -397,26 +469,35 @@ where
     if data.train_records.is_empty() {
         return invalid("train_records", "must not be empty");
     }
-    if data.eval_records.is_empty() {
-        return invalid("eval_records", "must not be empty");
+    if data.validation_records.is_empty() {
+        return invalid("validation_records", "must not be empty");
+    }
+    if data.test_records.is_empty() {
+        return invalid("test_records", "must not be empty");
     }
     if data.max_len < 2 {
         return invalid("max_len", "must be at least two");
     }
     config.validate()?;
 
+    // The UCI corpus is roughly 6.5:1 ham-to-spam. Without correction, the
+    // global minimum of unweighted cross-entropy is to predict ham for every
+    // message. Inverse-frequency weights make both classes contribute equally
+    // to the training objective and to checkpoint selection.
+    let class_weights = inverse_frequency_weights(data.train_records);
+
     let mut parameters = model.parameters();
     parameters.extend(head.parameters());
     let base_len = parameter_prefix_len(&parameters);
-    graph.truncate(base_len)?;
+    graph.truncate(base_len);
 
     let mut optimizer = AdamW::<R>::new(config.optimizer, &parameters)?;
     let mut history = SpamHistory::default();
     let mut stopping = EarlyStopping::new();
     let mut best_checkpoint: Option<Checkpoint<R>> = None;
-    let evaluation_data = SpamEvaluationSet {
+    let validation_data = SpamEvaluationSet {
         vocab: data.vocab,
-        records: data.eval_records,
+        records: data.validation_records,
         max_len: data.max_len,
     };
 
@@ -426,14 +507,15 @@ where
         model,
         head,
         SpamEvaluationSet {
-            vocab: evaluation_data.vocab,
-            records: evaluation_data.records,
-            max_len: evaluation_data.max_len,
+            vocab: validation_data.vocab,
+            records: validation_data.records,
+            max_len: validation_data.max_len,
         },
         0,
+        class_weights,
     )?;
     history.evaluations.push(initial);
-    let (improved, _) = stopping.observe(0, initial.loss, config.min_delta, config.patience);
+    let (improved, _) = stopping.observe_score(0, initial.auc, config.min_delta, config.patience);
     if improved {
         history.best_evaluation = Some(initial);
         best_checkpoint = Some(Checkpoint::capture(graph, &parameters, 0)?);
@@ -459,10 +541,11 @@ where
         let hidden =
             model.encode_with_dropout(graph, device, &token_ids, &token_type_ids, true, rng)?;
         let logits = head.forward(graph, device, hidden)?;
-        let (loss, gradient) = spam_loss_and_gradient(graph, logits, record.label, device)?;
+        let (loss, _, gradient) =
+            spam_loss_and_gradient(graph, logits, record.label, device, class_weights)?;
         graph.backward_with_grad(logits, gradient)?;
         optimizer.step(graph)?;
-        graph.truncate(base_len)?;
+        graph.truncate(base_len);
         step_losses.push(loss);
         last_step = step;
 
@@ -488,15 +571,16 @@ where
                 model,
                 head,
                 SpamEvaluationSet {
-                    vocab: evaluation_data.vocab,
-                    records: evaluation_data.records,
-                    max_len: evaluation_data.max_len,
+                    vocab: validation_data.vocab,
+                    records: validation_data.records,
+                    max_len: validation_data.max_len,
                 },
                 step,
+                class_weights,
             )?;
             history.evaluations.push(evaluation);
             let (improved, should_stop) =
-                stopping.observe(step, evaluation.loss, config.min_delta, config.patience);
+                stopping.observe_score(step, evaluation.auc, config.min_delta, config.patience);
             if improved {
                 history.best_evaluation = Some(evaluation);
                 best_checkpoint = Some(Checkpoint::capture(graph, &parameters, step)?);
@@ -519,17 +603,35 @@ where
         && let Some(checkpoint) = best_checkpoint.as_ref()
     {
         checkpoint.restore(graph, &parameters)?;
-        graph.truncate(base_len)?;
+        graph.truncate(base_len);
     }
 
-    history.final_evaluation = Some(evaluate_spam(
+    let final_validation = evaluate_spam(
         graph,
         device,
         model,
         head,
-        evaluation_data,
+        validation_data,
         final_step,
-    )?);
+        class_weights,
+    )?;
+    let test_threshold = final_validation.threshold;
+    let final_test = evaluate_spam_at_threshold(
+        graph,
+        device,
+        model,
+        head,
+        SpamEvaluationSet {
+            vocab: data.vocab,
+            records: data.test_records,
+            max_len: data.max_len,
+        },
+        final_step,
+        class_weights,
+        test_threshold,
+    )?;
+    history.final_evaluation = Some(final_validation);
+    history.final_test_evaluation = Some(final_test);
 
     if !step_losses.is_empty() {
         let references: Vec<&Tensor<R>> = step_losses.iter().collect();
@@ -539,109 +641,34 @@ where
     Ok(history)
 }
 
-/// Evaluates spam loss, accuracy, precision, recall, and F1 on held-out records.
-///
-/// Confusion counts are accumulated with device tensor operations; only the
-/// final scalars are copied back to the host.
-///
-/// # Errors
-///
-/// Returns an error if `records` is empty or a tensor operation fails.
-pub fn evaluate_spam<R>(
-    graph: &mut Graph<R>,
-    device: &R::Device,
-    model: &Bert,
-    head: &SpamHead,
-    data: SpamEvaluationSet<'_>,
-    step: usize,
-) -> Result<SpamEvaluation>
-where
-    R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
-{
-    if data.records.is_empty() {
-        return invalid("records", "must not be empty");
+#[derive(Debug, Clone, Copy)]
+struct ThresholdMetrics {
+    threshold: f32,
+    true_positives: usize,
+    false_positives: usize,
+    true_negatives: usize,
+    false_negatives: usize,
+    precision: f32,
+    recall: f32,
+    f1: f32,
+    accuracy: f32,
+}
+
+fn metrics_at_threshold(probabilities: &[(f32, usize)], threshold: f32) -> ThresholdMetrics {
+    let mut true_positives = 0;
+    let mut false_positives = 0;
+    let mut true_negatives = 0;
+    let mut false_negatives = 0;
+
+    for &(probability, label) in probabilities {
+        match (probability >= threshold, label) {
+            (true, SPAM) => true_positives += 1,
+            (true, HAM) => false_positives += 1,
+            (false, HAM) => true_negatives += 1,
+            (false, SPAM) => false_negatives += 1,
+            (_, _) => unreachable!("labels are HAM or SPAM"),
+        }
     }
-
-    let mut parameters = model.parameters();
-    parameters.extend(head.parameters());
-    let base_len = parameter_prefix_len(&parameters);
-
-    let mut total_loss: Option<Tensor<R>> = None;
-    let mut total_correct: Option<Tensor<R>> = None;
-    let mut total_tp: Option<Tensor<R>> = None;
-    let mut total_fp: Option<Tensor<R>> = None;
-    let mut total_tn: Option<Tensor<R>> = None;
-    let mut total_fn: Option<Tensor<R>> = None;
-
-    for record in data.records {
-        let (token_ids, token_type_ids) = encode_record(record, data.vocab, data.max_len)?;
-        let hidden = model.encode(graph, device, &token_ids, &token_type_ids)?;
-        let logits = head.forward(graph, device, hidden)?;
-        let (loss, _) = spam_loss_and_gradient(graph, logits, record.label, device)?;
-
-        let targets = Tensor::from_slice(&[record.label as i32], &[1], device)?;
-        let target_one_hot = targets.one_hot(SPAM_CLASSES)?;
-        let predictions = graph.nodes[logits].data.argmax(1, false)?;
-        let prediction_one_hot = predictions.one_hot(SPAM_CLASSES)?;
-
-        let predicted_spam = prediction_one_hot.narrow(1, SPAM, 1)?;
-        let predicted_ham = prediction_one_hot.narrow(1, HAM, 1)?;
-        let target_spam = target_one_hot.narrow(1, SPAM, 1)?;
-        let target_ham = target_one_hot.narrow(1, HAM, 1)?;
-
-        let tp = predicted_spam
-            .mul(&target_spam)?
-            .sum(&[1], false)?
-            .sum(&[0], true)?;
-        let fp = predicted_spam
-            .mul(&target_ham)?
-            .sum(&[1], false)?
-            .sum(&[0], true)?;
-        let tn = predicted_ham
-            .mul(&target_ham)?
-            .sum(&[1], false)?
-            .sum(&[0], true)?;
-        let fn_count = predicted_ham
-            .mul(&target_spam)?
-            .sum(&[1], false)?
-            .sum(&[0], true)?;
-        let correct = tp.add(&tn)?;
-
-        total_loss = Some(match total_loss {
-            Some(total) => total.add(&loss)?,
-            None => loss,
-        });
-        total_correct = Some(match total_correct {
-            Some(total) => total.add(&correct)?,
-            None => correct,
-        });
-        total_tp = Some(match total_tp {
-            Some(total) => total.add(&tp)?,
-            None => tp,
-        });
-        total_fp = Some(match total_fp {
-            Some(total) => total.add(&fp)?,
-            None => fp,
-        });
-        total_tn = Some(match total_tn {
-            Some(total) => total.add(&tn)?,
-            None => tn,
-        });
-        total_fn = Some(match total_fn {
-            Some(total) => total.add(&fn_count)?,
-            None => fn_count,
-        });
-
-        graph.truncate(base_len)?;
-    }
-
-    let total_loss = read_scalar(total_loss)?;
-    let total_correct = read_scalar(total_correct)?;
-    let true_positives = read_scalar(total_tp)? as usize;
-    let false_positives = read_scalar(total_fp)? as usize;
-    let true_negatives = read_scalar(total_tn)? as usize;
-    let false_negatives = read_scalar(total_fn)? as usize;
 
     let precision_denominator = true_positives + false_positives;
     let recall_denominator = true_positives + false_negatives;
@@ -660,14 +687,10 @@ where
     } else {
         2.0 * precision * recall / (precision + recall)
     };
+    let accuracy = (true_positives + true_negatives) as f32 / probabilities.len() as f32;
 
-    Ok(SpamEvaluation {
-        step,
-        loss: total_loss / data.records.len() as f32,
-        accuracy: total_correct / data.records.len() as f32,
-        examples: data.records.len(),
-        spam_examples: true_positives + false_negatives,
-        ham_examples: true_negatives + false_positives,
+    ThresholdMetrics {
+        threshold,
         true_positives,
         false_positives,
         true_negatives,
@@ -675,6 +698,223 @@ where
         precision,
         recall,
         f1,
+        accuracy,
+    }
+}
+
+/// Computes ROC AUC with average ranks for tied probabilities.
+fn roc_auc(probabilities: &[(f32, usize)]) -> f32 {
+    let spam_count = probabilities
+        .iter()
+        .filter(|&&(_, label)| label == SPAM)
+        .count();
+    let ham_count = probabilities.len() - spam_count;
+    if spam_count == 0 || ham_count == 0 {
+        return 0.5;
+    }
+
+    let mut ranked: Vec<(f32, bool)> = probabilities
+        .iter()
+        .map(|&(probability, label)| (probability, label == SPAM))
+        .collect();
+    ranked.sort_by(|left, right| left.0.total_cmp(&right.0));
+
+    let mut spam_rank_sum = 0.0_f64;
+    let mut start = 0;
+    while start < ranked.len() {
+        let mut end = start + 1;
+        while end < ranked.len() && ranked[end].0 == ranked[start].0 {
+            end += 1;
+        }
+        let average_rank = (start + 1 + end) as f64 / 2.0;
+        for &(probability, is_spam) in &ranked[start..end] {
+            debug_assert_eq!(probability, ranked[start].0);
+            if is_spam {
+                spam_rank_sum += average_rank;
+            }
+        }
+        start = end;
+    }
+
+    let spam_count_f = spam_count as f64;
+    let ham_count_f = ham_count as f64;
+    let auc =
+        (spam_rank_sum - spam_count_f * (spam_count_f + 1.0) / 2.0) / (spam_count_f * ham_count_f);
+    auc as f32
+}
+
+fn better_threshold(candidate: ThresholdMetrics, current: ThresholdMetrics) -> bool {
+    if (candidate.f1 - current.f1).abs() > 1e-6 {
+        return candidate.f1 > current.f1;
+    }
+    if (candidate.accuracy - current.accuracy).abs() > 1e-6 {
+        return candidate.accuracy > current.accuracy;
+    }
+    (candidate.threshold - 0.5).abs() < (current.threshold - 0.5).abs()
+}
+
+/// Picks the spam-probability threshold with the best F1 on the given records.
+///
+/// Grid points plus every observed probability are considered, so the selected
+/// threshold is one of the probabilities the model actually produces. Ties
+/// prefer better accuracy, then a threshold closer to `0.5`.
+fn choose_spam_threshold(probabilities: &[(f32, usize)]) -> ThresholdMetrics {
+    let mut candidates: Vec<f32> = (0..=100).map(|step| step as f32 / 100.0).collect();
+    candidates.extend(probabilities.iter().map(|&(probability, _)| probability));
+    candidates.sort_by(f32::total_cmp);
+    candidates.dedup();
+
+    let mut best = metrics_at_threshold(probabilities, 0.5);
+    for threshold in candidates {
+        let candidate = metrics_at_threshold(probabilities, threshold);
+        if better_threshold(candidate, best) {
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// Evaluates spam losses and selects the decision threshold on the records.
+///
+/// `class_weights` scales the training cross-entropy; `loss` remains unweighted
+/// so it stays comparable across corpora. Use this on validation data only: the
+/// threshold, confusion matrix, and classification metrics are tuned on the
+/// supplied records.
+///
+/// # Errors
+///
+/// Returns an error if `records` is empty or a tensor operation fails.
+pub fn evaluate_spam<R>(
+    graph: &mut Graph<R>,
+    device: &R::Device,
+    model: &Bert,
+    head: &SpamHead,
+    data: SpamEvaluationSet<'_>,
+    step: usize,
+    class_weights: [f32; SPAM_CLASSES],
+) -> Result<SpamEvaluation>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+{
+    evaluate_spam_impl(graph, device, model, head, data, step, class_weights, None)
+}
+
+/// Evaluates spam losses at a fixed decision threshold.
+///
+/// This is used for the final test report so the threshold comes from the
+/// validation split and is not tuned on the test data.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_spam_at_threshold<R>(
+    graph: &mut Graph<R>,
+    device: &R::Device,
+    model: &Bert,
+    head: &SpamHead,
+    data: SpamEvaluationSet<'_>,
+    step: usize,
+    class_weights: [f32; SPAM_CLASSES],
+    threshold: f32,
+) -> Result<SpamEvaluation>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+{
+    evaluate_spam_impl(
+        graph,
+        device,
+        model,
+        head,
+        data,
+        step,
+        class_weights,
+        Some(threshold),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_spam_impl<R>(
+    graph: &mut Graph<R>,
+    device: &R::Device,
+    model: &Bert,
+    head: &SpamHead,
+    data: SpamEvaluationSet<'_>,
+    step: usize,
+    class_weights: [f32; SPAM_CLASSES],
+    fixed_threshold: Option<f32>,
+) -> Result<SpamEvaluation>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+{
+    if data.records.is_empty() {
+        return invalid("records", "must not be empty");
+    }
+
+    let mut parameters = model.parameters();
+    parameters.extend(head.parameters());
+    let base_len = parameter_prefix_len(&parameters);
+
+    let mut probabilities = Vec::with_capacity(data.records.len());
+    let mut total_loss: Option<Tensor<R>> = None;
+    let mut total_weighted_loss: Option<Tensor<R>> = None;
+
+    for record in data.records {
+        let (token_ids, token_type_ids) = encode_record(record, data.vocab, data.max_len)?;
+        let hidden = model.encode(graph, device, &token_ids, &token_type_ids)?;
+        let logits = head.forward(graph, device, hidden)?;
+        let (loss, weighted_loss, _) =
+            spam_loss_and_gradient(graph, logits, record.label, device, class_weights)?;
+
+        let class_probabilities = graph.nodes[logits].data.softmax(-1)?.to_vec::<f32>();
+        if class_probabilities.len() != SPAM_CLASSES {
+            return invalid(
+                "logits",
+                format!(
+                    "expected {SPAM_CLASSES} probabilities, got {}",
+                    class_probabilities.len()
+                ),
+            );
+        }
+        probabilities.push((class_probabilities[SPAM], record.label));
+
+        total_loss = Some(match total_loss {
+            Some(total) => total.add(&loss)?,
+            None => loss,
+        });
+        total_weighted_loss = Some(match total_weighted_loss {
+            Some(total) => total.add(&weighted_loss)?,
+            None => weighted_loss,
+        });
+
+        graph.truncate(base_len);
+    }
+
+    let metrics = match fixed_threshold {
+        Some(threshold) => metrics_at_threshold(&probabilities, threshold),
+        None => choose_spam_threshold(&probabilities),
+    };
+    let spam_examples = probabilities
+        .iter()
+        .filter(|&&(_, label)| label == SPAM)
+        .count();
+
+    Ok(SpamEvaluation {
+        step,
+        loss: read_scalar(total_loss)? / data.records.len() as f32,
+        weighted_loss: read_scalar(total_weighted_loss)? / data.records.len() as f32,
+        threshold: metrics.threshold,
+        auc: roc_auc(&probabilities),
+        accuracy: metrics.accuracy,
+        examples: data.records.len(),
+        spam_examples,
+        ham_examples: data.records.len() - spam_examples,
+        true_positives: metrics.true_positives,
+        false_positives: metrics.false_positives,
+        true_negatives: metrics.true_negatives,
+        false_negatives: metrics.false_negatives,
+        precision: metrics.precision,
+        recall: metrics.recall,
+        f1: metrics.f1,
     })
 }
 
@@ -686,7 +926,20 @@ fn read_scalar<R: Runtime>(tensor: Option<Tensor<R>>) -> Result<f32> {
         .ok_or_else(|| Error::Msg("expected a scalar tensor".to_string()))
 }
 
-/// Predicts the class of one message, reading back only the two probabilities.
+/// Encoding and decision settings for [`predict_spam`].
+pub struct SpamPredictionConfig<'a> {
+    /// Vocabulary shared with the trained model.
+    pub vocab: &'a BertVocab,
+    /// Maximum sequence length, including `[CLS]` and `[SEP]`.
+    pub max_len: usize,
+    /// Spam probability threshold selected on validation data.
+    pub threshold: f32,
+}
+
+/// Predicts the class of one message with an explicit spam threshold.
+///
+/// Reading back two probabilities is unavoidable here; training and evaluation
+/// use device tensor operations for their aggregate metrics.
 ///
 /// # Errors
 ///
@@ -696,9 +949,8 @@ pub fn predict_spam<R>(
     device: &R::Device,
     model: &Bert,
     head: &SpamHead,
-    vocab: &BertVocab,
     record: &SpamRecord,
-    max_len: usize,
+    config: &SpamPredictionConfig<'_>,
 ) -> Result<SpamPrediction>
 where
     R: Runtime<DType = DType>,
@@ -708,7 +960,7 @@ where
     parameters.extend(head.parameters());
     let base_len = parameter_prefix_len(&parameters);
 
-    let (token_ids, token_type_ids) = encode_record(record, vocab, max_len)?;
+    let (token_ids, token_type_ids) = encode_record(record, config.vocab, config.max_len)?;
     let hidden = model.encode(graph, device, &token_ids, &token_type_ids)?;
     let logits = head.forward(graph, device, hidden)?;
     let probabilities = graph.nodes[logits].data.softmax(-1)?.to_vec::<f32>();
@@ -723,13 +975,13 @@ where
     }
 
     let spam_probability = probabilities[SPAM];
-    let predicted = if spam_probability > probabilities[HAM] {
+    let predicted = if spam_probability >= config.threshold {
         SPAM
     } else {
         HAM
     };
 
-    graph.truncate(base_len)?;
+    graph.truncate(base_len);
     Ok(SpamPrediction {
         target: record.label,
         predicted,
@@ -742,7 +994,8 @@ fn spam_loss_and_gradient<R>(
     logits: NodeId,
     label: usize,
     device: &R::Device,
-) -> Result<(Tensor<R>, Tensor<R>)>
+    class_weights: [f32; SPAM_CLASSES],
+) -> Result<(Tensor<R>, Tensor<R>, Tensor<R>)>
 where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
@@ -771,7 +1024,11 @@ where
         .mul_scalar(-1.0)?;
     let gradient = log_probabilities.exp()?.sub(&one_hot)?;
 
-    Ok((loss, gradient))
+    let weight = f64::from(class_weights[label]);
+    let weighted_loss = loss.mul_scalar(weight)?;
+    let weighted_gradient = gradient.mul_scalar(weight)?;
+
+    Ok((loss, weighted_loss, weighted_gradient))
 }
 
 fn parameter_prefix_len(parameters: &[NodeId]) -> usize {
@@ -789,7 +1046,8 @@ fn invalid<T>(argument: &'static str, reason: impl Into<String>) -> Result<T> {
 ///
 /// Positional arguments are `[DATA_TSV] [STEPS]`. Capacity flags are
 /// `--d-model`, `--d-ff`, `--n-heads`, `--layers`, `--max-len`, and `--dropout`;
-/// `--cpu` and `--spam` are handled by the binary.
+/// `--lr` overrides the peak learning rate. `--cpu` and `--spam` are handled by
+/// the binary.
 ///
 /// # Errors
 ///
@@ -799,7 +1057,7 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
 {
-    let arguments = ExampleArgs::parse()?;
+    let arguments = ExampleArgs::parse(ExampleKind::Spam)?;
     let data_path = arguments
         .data_path
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SPAM_DATA));
@@ -808,14 +1066,19 @@ where
     let max_len = capacity.max_len;
 
     let records = load_spam_records(&data_path)?;
-    let (training_records, evaluation_records) = split_every_nth(&records, 10);
+    let (records, duplicates_removed) = deduplicate_records(records);
+    let mut split_rng = StdRng::seed_from_u64(23);
+    let (training_records, validation_records, test_records) =
+        split_train_validation_test(&records, &mut split_rng);
 
-    // Build the vocabulary from training messages only so held-out words cannot
-    // leak into it. Unknown evaluation words map to `[UNK]`.
-    let vocab = BertVocab::build_from_texts(
+    // Learn WordPiece pieces from training messages only so validation and test
+    // words cannot leak into the vocabulary. Unknown evaluation characters map
+    // to `[UNK]`.
+    let vocab = BertVocab::build_from_texts_with_strategy(
         training_records.iter().map(|record| record.text.as_str()),
-        4_000,
+        BERT_VOCAB_SIZE,
         1,
+        EncodingStrategy::WordPiece,
     );
     let mut graph = Graph::<R>::new();
     let model = Bert::new(&mut graph, device, capacity.bert_config(vocab.len()))?;
@@ -829,14 +1092,21 @@ where
     println!("  corpus:            {}", data_path.display());
     println!("  steps:             {}", steps);
     println!(
-        "  messages:          {} ({} train / {} evaluation; {} spam / {} ham)",
+        "  messages:          {} ({} duplicates removed; {} train / {} validation / {} test; {} spam / {} ham)",
         records.len(),
+        duplicates_removed,
         training_records.len(),
-        evaluation_records.len(),
+        validation_records.len(),
+        test_records.len(),
         corpus_spam,
         records.len() - corpus_spam
     );
+    let class_weights = inverse_frequency_weights(&training_records);
     println!("  vocabulary:        {} word pieces", vocab.len());
+    println!(
+        "  class weights:     ham {:.2}, spam {:.2}",
+        class_weights[HAM], class_weights[SPAM]
+    );
     println!(
         "  model:             {} layers, d_model={}, d_ff={}, {} heads, max_len={}, dropout={:.2}, 2 classes",
         model.config.n_layers,
@@ -857,14 +1127,19 @@ where
         SpamTrainingSet {
             vocab: &vocab,
             train_records: &training_records,
-            eval_records: &evaluation_records,
+            validation_records: &validation_records,
+            test_records: &test_records,
             max_len,
         },
         &SpamTrainConfig {
             steps,
             progress_interval: validation_interval,
+            // This demo trains the encoder from scratch rather than
+            // fine-tuning a pretrained checkpoint. 1e-4 is high enough to
+            // learn useful features but stable at BERT-base width; `--lr`
+            // overrides it for experiments.
             optimizer: AdamWConfig {
-                learning_rate: 1e-3,
+                learning_rate: arguments.learning_rate.unwrap_or(1e-4),
                 weight_decay: 0.01,
                 ..Default::default()
             },
@@ -878,7 +1153,9 @@ where
         &mut rng,
     )?;
 
-    if let Some(evaluation) = history.final_evaluation {
+    if let (Some(validation), Some(test)) =
+        (history.final_evaluation, history.final_test_evaluation)
+    {
         let mean_training_loss = if history.losses.is_empty() {
             f32::NAN
         } else {
@@ -887,63 +1164,64 @@ where
 
         println!();
         println!(
-            "Final result (step {} of {}):",
-            evaluation.step, history.steps_run
+            "Training summary: {} steps run; best validation checkpoint at step {}.",
+            history.steps_run, validation.step
         );
         println!(
             "  training loss:   {:.4} (mean), {:.4} (last step)",
             mean_training_loss,
             history.final_loss().unwrap_or(f32::NAN)
         );
-        println!("  evaluation loss: {:.4}", evaluation.loss);
-        println!(
-            "  accuracy:        {:.1}% ({} messages, {} spam / {} ham)",
-            evaluation.accuracy * 100.0,
-            evaluation.examples,
-            evaluation.spam_examples,
-            evaluation.ham_examples
-        );
-        println!(
-            "  spam precision:  {:.1}% ({}/{})",
-            evaluation.precision * 100.0,
-            evaluation.true_positives,
-            evaluation.true_positives + evaluation.false_positives
-        );
-        println!(
-            "  spam recall:     {:.1}% ({}/{})",
-            evaluation.recall * 100.0,
-            evaluation.true_positives,
-            evaluation.true_positives + evaluation.false_negatives
-        );
-        println!("  spam F1:         {:.1}%", evaluation.f1 * 100.0);
-        println!(
-            "  confusion:       TP={} FP={} TN={} FN={}",
-            evaluation.true_positives,
-            evaluation.false_positives,
-            evaluation.true_negatives,
-            evaluation.false_negatives
-        );
         if let Some(best) = history.best_evaluation {
-            println!("  best validation: {:.4} at step {}", best.loss, best.step);
+            println!(
+                "  best validation: ROC AUC {:.4} at step {} (F1 {:.1}% at threshold {:.3})",
+                best.auc,
+                best.step,
+                best.f1 * 100.0,
+                best.threshold
+            );
         }
         if history.stopped_early {
             println!("  early stopping ended training before the requested steps");
         }
+
+        println!();
+        print_spam_evaluation(
+            "Validation (checkpoint and threshold selection)",
+            &validation,
+        );
+        println!();
+        print_spam_evaluation("Test (held out; uses validation threshold)", &test);
     }
 
-    // Pick fresh held-out messages for the display on every run. Accuracy above
-    // still uses the whole fixed evaluation split.
+    // Pick fresh held-out messages for the display on every run.
     let sample_seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos() as u64)
         ^ u64::from(std::process::id());
     let mut display_rng = StdRng::seed_from_u64(sample_seed);
-    let display_records = reservoir_sample(&evaluation_records, DISPLAY_EXAMPLES, &mut display_rng);
+    let display_records = reservoir_sample(&test_records, DISPLAY_EXAMPLES, &mut display_rng);
+
+    let decision_threshold = history
+        .final_evaluation
+        .map_or(0.5, |evaluation| evaluation.threshold);
+    let prediction_config = SpamPredictionConfig {
+        vocab: &vocab,
+        max_len,
+        threshold: decision_threshold,
+    };
 
     println!();
     println!("Sample spam predictions:");
     for record in &display_records {
-        let prediction = predict_spam(&mut graph, device, &model, &head, &vocab, record, max_len)?;
+        let prediction = predict_spam(
+            &mut graph,
+            device,
+            &model,
+            &head,
+            record,
+            &prediction_config,
+        )?;
         let label_name = if record.label == SPAM { "spam" } else { "ham" };
         let predicted_name = if prediction.predicted == SPAM {
             "spam"
@@ -962,6 +1240,43 @@ where
     Ok(())
 }
 
+fn print_spam_evaluation(label: &str, evaluation: &SpamEvaluation) {
+    println!("{label}:");
+    println!(
+        "  loss:            {:.4} (weighted {:.4})",
+        evaluation.loss, evaluation.weighted_loss
+    );
+    println!(
+        "  accuracy:        {:.1}% ({} messages, {} spam / {} ham)",
+        evaluation.accuracy * 100.0,
+        evaluation.examples,
+        evaluation.spam_examples,
+        evaluation.ham_examples
+    );
+    println!(
+        "  spam precision:  {:.1}% ({}/{})",
+        evaluation.precision * 100.0,
+        evaluation.true_positives,
+        evaluation.true_positives + evaluation.false_positives
+    );
+    println!(
+        "  spam recall:     {:.1}% ({}/{})",
+        evaluation.recall * 100.0,
+        evaluation.true_positives,
+        evaluation.true_positives + evaluation.false_negatives
+    );
+    println!("  spam F1:         {:.1}%", evaluation.f1 * 100.0);
+    println!("  ROC AUC:         {:.4}", evaluation.auc);
+    println!("  threshold:       {:.3}", evaluation.threshold);
+    println!(
+        "  confusion:       TP={} FP={} TN={} FN={}",
+        evaluation.true_positives,
+        evaluation.false_positives,
+        evaluation.true_negatives,
+        evaluation.false_negatives
+    );
+}
+
 fn short_text(text: &str, max_chars: usize) -> String {
     let short: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -975,6 +1290,7 @@ fn short_text(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::bert::BertConfig;
+    use crate::bert::encoding::{BERT_UNK_TOKEN, EncodingStrategy};
     use numr::runtime::cpu::{CpuDevice, CpuRuntime};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
@@ -989,12 +1305,71 @@ mod tests {
     }
 
     #[test]
+    fn test_inverse_frequency_weights_upweight_spam() {
+        let mut imbalanced = vec![SpamRecord::new("ordinary message", HAM); 9];
+        imbalanced.push(SpamRecord::new("Free money now", SPAM));
+
+        let weights = inverse_frequency_weights(&imbalanced);
+
+        assert!((weights[HAM] - 5.0 / 9.0).abs() < 1e-5);
+        assert!((weights[SPAM] - 5.0).abs() < 1e-5);
+        assert!(weights[SPAM] > weights[HAM]);
+    }
+
+    #[test]
+    fn test_roc_auc_with_ties() {
+        let perfect = vec![(0.2, HAM), (0.3, HAM), (0.8, SPAM), (0.9, SPAM)];
+        assert_eq!(roc_auc(&perfect), 1.0);
+
+        let tied = vec![(0.5, HAM), (0.5, SPAM)];
+        assert_eq!(roc_auc(&tied), 0.5);
+
+        let inverted = vec![(0.9, HAM), (0.1, SPAM)];
+        assert_eq!(roc_auc(&inverted), 0.0);
+    }
+
+    #[test]
+    fn test_choose_spam_threshold_separates_classes() {
+        let probabilities = vec![
+            (0.20, HAM),
+            (0.55, HAM),
+            (0.30, HAM),
+            (0.80, SPAM),
+            (0.90, SPAM),
+        ];
+
+        let metrics = choose_spam_threshold(&probabilities);
+
+        assert!(metrics.threshold > 0.55);
+        assert_eq!(metrics.true_positives, 2);
+        assert_eq!(metrics.false_positives, 0);
+        assert_eq!(metrics.f1, 1.0);
+        assert_eq!(metrics.accuracy, 1.0);
+    }
+
+    #[test]
     fn test_parse_spam_records() -> io::Result<()> {
         let parsed = parse_spam_records("ham\tHello\nspam\tFree cash\n")?;
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], SpamRecord::new("Hello", HAM));
         assert_eq!(parsed[1], SpamRecord::new("Free cash", SPAM));
         Ok(())
+    }
+
+    #[test]
+    fn test_deduplicate_records_keeps_first_copy() {
+        let duplicated = vec![
+            SpamRecord::new("Free cash", SPAM),
+            SpamRecord::new("Free cash", SPAM),
+            SpamRecord::new("Hello", HAM),
+        ];
+
+        let (unique, removed) = deduplicate_records(duplicated);
+
+        assert_eq!(removed, 1);
+        assert_eq!(unique.len(), 2);
+        assert_eq!(unique[0], SpamRecord::new("Free cash", SPAM));
+        assert_eq!(unique[1], SpamRecord::new("Hello", HAM));
     }
 
     #[test]
@@ -1015,11 +1390,36 @@ mod tests {
     }
 
     #[test]
+    fn test_encode_record_uses_wordpiece_subwords() -> Result<()> {
+        let corpus = records();
+        let vocab = BertVocab::build_from_texts_with_strategy(
+            corpus.iter().map(|record| record.text.as_str()),
+            64,
+            1,
+            EncodingStrategy::WordPiece,
+        );
+
+        let (spam_ids, spam_types) = encode_record(&corpus[0], &vocab, 12)?;
+        let (ham_ids, ham_types) = encode_record(&corpus[1], &vocab, 12)?;
+
+        assert!(spam_ids.iter().any(|&id| id != BERT_UNK_TOKEN));
+        assert!(ham_ids.iter().any(|&id| id != BERT_UNK_TOKEN));
+        assert_ne!(spam_ids, ham_ids);
+        assert_eq!(spam_ids.len(), spam_types.len());
+        assert_eq!(ham_ids.len(), ham_types.len());
+        Ok(())
+    }
+
+    #[test]
     fn test_train_spam_reduces_loss() -> Result<()> {
         let device = CpuDevice::new();
         let corpus = records();
-        let vocab =
-            BertVocab::build_from_texts(corpus.iter().map(|record| record.text.as_str()), 64, 1);
+        let vocab = BertVocab::build_from_texts_with_strategy(
+            corpus.iter().map(|record| record.text.as_str()),
+            64,
+            1,
+            EncodingStrategy::WordPiece,
+        );
         let mut graph = Graph::<CpuRuntime>::new();
         let model = Bert::new(
             &mut graph,
@@ -1046,7 +1446,8 @@ mod tests {
             SpamTrainingSet {
                 vocab: &vocab,
                 train_records: &corpus[..2],
-                eval_records: &corpus[2..],
+                validation_records: &corpus[2..],
+                test_records: &corpus[3..],
                 max_len: 12,
             },
             &SpamTrainConfig {
@@ -1078,8 +1479,26 @@ mod tests {
         assert!((0.0..=1.0).contains(&evaluation.recall));
         assert!((0.0..=1.0).contains(&evaluation.f1));
         assert!(evaluation.loss.is_finite());
+        assert!(evaluation.weighted_loss.is_finite());
+        let test_evaluation = history
+            .final_test_evaluation
+            .expect("final test evaluation");
+        assert_eq!(test_evaluation.examples, 1);
+        assert!(test_evaluation.loss.is_finite());
 
-        let prediction = predict_spam(&mut graph, &device, &model, &head, &vocab, &corpus[0], 12)?;
+        let prediction_config = SpamPredictionConfig {
+            vocab: &vocab,
+            max_len: 12,
+            threshold: evaluation.threshold,
+        };
+        let prediction = predict_spam(
+            &mut graph,
+            &device,
+            &model,
+            &head,
+            &corpus[0],
+            &prediction_config,
+        )?;
         assert!(prediction.spam_probability.is_finite());
         assert!(prediction.predicted < SPAM_CLASSES);
         Ok(())

@@ -17,16 +17,22 @@
 //! autograd engine accumulates them.
 //!
 //! The optimizer keeps its entire state on the selected runtime. Parameters are
-//! flattened into one contiguous vector, gradients are concatenated once per
-//! step, and the update is a short sequence of element-wise kernels over that
-//! vector. This launches a handful of kernels per step instead of a handful per
-//! parameter, and it avoids copying parameters or gradients to the host.
+//! flattened into one contiguous vector and gradients are concatenated once per
+//! step. Element-wise kernels are applied in bounded chunks so large models do
+//! not exceed the WebGPU dispatch limit. This avoids copying parameters or
+//! gradients to the host.
 
 use crate::autograd::{Graph, NodeId};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
 use numr::prelude::*;
 use std::collections::HashSet;
+
+/// Maximum elements passed to one scalar or element-wise kernel.
+///
+/// WebGPU limits each dispatch dimension to 65,535 workgroups. Chunking the
+/// flattened optimizer state keeps BERT-base updates below that limit.
+const MAX_ELEMENTS_PER_KERNEL: usize = 1 << 20;
 
 /// Hyperparameters for [`AdamW`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -229,30 +235,51 @@ where
         let flat_gradient = Tensor::cat(&gradient_refs, 0)?;
 
         let state = self.state.as_mut().expect("optimizer state initialized");
+        let element_count = flat_gradient.numel();
+        let chunk_size = MAX_ELEMENTS_PER_KERNEL.max(1);
+        let chunk_count = element_count.div_ceil(chunk_size);
+        let mut updated_chunks = Vec::with_capacity(chunk_count);
+        let mut first_chunks = Vec::with_capacity(chunk_count);
+        let mut second_chunks = Vec::with_capacity(chunk_count);
 
-        let first_moment = state
-            .first_moment
-            .mul_scalar(config.beta1 as f64)?
-            .add(&flat_gradient.mul_scalar((1.0 - config.beta1) as f64)?)?;
-        let second_moment = state.second_moment.mul_scalar(config.beta2 as f64)?.add(
-            &flat_gradient
-                .mul(&flat_gradient)?
-                .mul_scalar((1.0 - config.beta2) as f64)?,
-        )?;
+        for start in (0..element_count).step_by(chunk_size) {
+            let end = usize::min(start + chunk_size, element_count);
+            let length = end - start;
+            let gradient = flat_gradient.narrow(0, start, length)?.contiguous()?;
+            let parameters = state.parameters.narrow(0, start, length)?.contiguous()?;
+            let first = state.first_moment.narrow(0, start, length)?.contiguous()?;
+            let second = state.second_moment.narrow(0, start, length)?.contiguous()?;
 
-        let denominator = second_moment
-            .mul_scalar(1.0_f64 / bias_correction2 as f64)?
-            .sqrt()?
-            .add_scalar(config.eps as f64)?;
-        let adaptive = first_moment
-            .mul_scalar(1.0_f64 / bias_correction1 as f64)?
-            .div(&denominator)?;
+            let next_first = first
+                .mul_scalar(config.beta1 as f64)?
+                .add(&gradient.mul_scalar((1.0 - config.beta1) as f64)?)?;
+            let next_second = second.mul_scalar(config.beta2 as f64)?.add(
+                &gradient
+                    .mul(&gradient)?
+                    .mul_scalar((1.0 - config.beta2) as f64)?,
+            )?;
 
-        let decay = config.learning_rate * config.weight_decay;
-        let updated = state
-            .parameters
-            .mul_scalar((1.0 - decay) as f64)?
-            .sub(&adaptive.mul_scalar(config.learning_rate as f64)?)?;
+            let denominator = next_second
+                .mul_scalar(1.0_f64 / bias_correction2 as f64)?
+                .sqrt()?
+                .add_scalar(config.eps as f64)?;
+            let adaptive = next_first
+                .mul_scalar(1.0_f64 / bias_correction1 as f64)?
+                .div(&denominator)?;
+
+            let decay = config.learning_rate * config.weight_decay;
+            let updated = parameters
+                .mul_scalar((1.0 - decay) as f64)?
+                .sub(&adaptive.mul_scalar(config.learning_rate as f64)?)?;
+
+            first_chunks.push(next_first);
+            second_chunks.push(next_second);
+            updated_chunks.push(updated);
+        }
+
+        let first_moment = Tensor::cat(&first_chunks.iter().collect::<Vec<_>>(), 0)?;
+        let second_moment = Tensor::cat(&second_chunks.iter().collect::<Vec<_>>(), 0)?;
+        let updated = Tensor::cat(&updated_chunks.iter().collect::<Vec<_>>(), 0)?;
 
         // Give every graph parameter a contiguous view of its slice. The
         // `contiguous` call materializes the slice, so later operations do not
