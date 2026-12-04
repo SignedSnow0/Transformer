@@ -1,12 +1,14 @@
-# BERT from scratch
+# Transformers from scratch
 
-A small, readable implementation of the BERT encoder and three end-to-end
-examples built directly on a local reverse-mode autograd engine. The tensor
-kernels come from the `numr` crate; the model, attention, training loop, and
-optimizer are implemented in this repository.
+A small, readable implementation of a BERT encoder, a Transformer decoder, and
+four end-to-end examples built directly on a local reverse-mode autograd engine.
+The tensor kernels come from the `numr` crate; the models, attention, training
+loops, and optimizer are implemented in this repository.
 
-This project is **BERT-only**. It does not implement a Transformer decoder,
-causal self-attention, cross-attention, or a sequence-to-sequence demo.
+The encoder follows BERT. The decoder adds causal self-attention,
+encoder-decoder cross-attention, and greedy autoregressive generation. The
+encoder-only examples still match BERT; the `--seq2seq` demo is a conventional
+encoder-decoder Transformer and does not use BERT's masked-language-model head.
 
 ## What is implemented
 
@@ -14,22 +16,50 @@ causal self-attention, cross-attention, or a sequence-to-sequence demo.
   dropout
 - Bidirectional multi-head self-attention with per-head query/key/value
   projections and concatenated head outputs
-- Post-LayerNorm residual encoder blocks with GELU feed-forward networks
+- Causal multi-head self-attention with an additive triangular mask
+- Encoder-decoder cross-attention with separate decoder queries and encoder
+  keys/values
+- Post-LayerNorm encoder and decoder blocks with GELU feed-forward networks
+- An encoder-decoder Transformer with separate source/target embeddings and an
+  autoregressive vocabulary projection
 - A masked-language-model head with a dense projection, GELU, LayerNorm, and a
   vocabulary projection tied to the token embedding table
 - BERT's 80/10/10 masking rule: 80% `[MASK]`, 10% random token, 10% unchanged
-- MLM as the only pretraining objective; next-sentence prediction (NSP) is not
-  implemented
+- MLM as the only BERT pretraining objective; next-sentence prediction (NSP) is
+  not implemented
 - AdamW with bias correction, decoupled weight decay, and a linear warmup /
   cosine decay learning-rate schedule
 - Device-resident checkpoints, early stopping, and validation-based model
   selection
 
 The encoder follows Devlin et al. (2019). Architecture choices from Vaswani et
-al. (2017) are used only where they also apply to BERT (for example scaled
-dot-product attention and post-LayerNorm residual blocks).
+al. (2017) are used for the encoder-decoder model and wherever they also apply
+to BERT (for example scaled dot-product attention and post-LayerNorm residual
+blocks).
 
 ## Examples
+
+### Full transformer sequence reversal
+
+The `--seq2seq` demo trains the encoder-decoder Transformer on variable-length
+digit reversal. The encoder reads `d1 ... dL [SEP]`. The decoder is trained with
+teacher forcing on `[CLS] dL ... d1 [SEP]`, where `[CLS]` acts as the
+start-of-sequence token and `[SEP]` as end-of-sequence. This is real
+autoregressive generation: at evaluation time the decoder feeds its own
+previous prediction back in until it emits `[SEP]`.
+
+- Data: synthetic sequences of distinct digits, lengths sampled from 1 to
+  `--seq-len` (default 8)
+- Default training length: 10,000 steps
+- Default model: 2 encoder + 2 decoder layers, `d_model=64`, `d_ff=128`,
+  4 heads, `max_len=16`, `dropout=0`
+- Loss: teacher-forced next-token cross-entropy, including the end token
+- Metrics: teacher-forced token accuracy and greedy exact-match accuracy
+- Validation selects the checkpoint; the test split is scored once
+
+Dropout defaults to zero for this toy demo because training uses one example per
+optimizer step, so dropout makes the gradients much noisier. Pass `--dropout`
+to regularize a larger run.
 
 ### Masked language modelling
 
@@ -85,10 +115,9 @@ independently.
 - Test: a disjoint fixed sample, scored once after the best checkpoint is
   restored
 
-This task only works for fixed-length sequences. Reversal with variable lengths
-or arbitrary text would need padding/length handling or a decoder, neither of
-which is part of this demo. The token classifier is trained from scratch; it
-does not reuse the pretrained MLM head.
+This task only works for fixed-length sequences. For variable lengths and real
+autoregressive generation, use the `--seq2seq` demo. The token classifier is
+trained from scratch; it does not reuse the pretrained MLM head.
 
 ## Running
 
@@ -98,6 +127,7 @@ CPU backend:
 cargo run --release -- --cpu
 cargo run --release -- --cpu --spam
 cargo run --release -- --cpu --reverse
+cargo run --release -- --cpu --seq2seq
 ```
 
 The binary uses WebGPU when an adapter is available and falls back to CPU
@@ -109,9 +139,11 @@ WordPiece vocabulary. The spam example defaults to a compact 4-layer model
 (`d_model=128`, `d_ff=512`, 4 heads, `max_len=128`) so its 1,000-step CPU run
 learns useful features. The MLM learning rate defaults to `1e-3` with 500
 warmup steps; the spam example defaults to `1e-4` with 50 warmup steps. The
-reversal demo uses the smaller defaults listed above, a learning rate of
-`3e-3`, and 100 warmup steps. For quick experiments, pass a smaller capacity,
-fewer steps, or a different corpus:
+fixed-length reversal demo uses the smaller defaults listed above, a learning
+rate of `3e-3`, and 100 warmup steps. The encoder-decoder reversal demo uses
+2 encoder + 2 decoder layers, `dropout=0`, a learning rate of `1e-3`, and
+10,000 steps. For quick experiments, pass a smaller capacity, fewer steps, or a
+different corpus:
 
 ```bash
 cargo run --release -- --cpu --d-model 64 --d-ff 128 --n-heads 4 --layers 2 \
@@ -119,14 +151,16 @@ cargo run --release -- --cpu --d-model 64 --d-ff 128 --n-heads 4 --layers 2 \
 cargo run --release -- --cpu --spam --d-model 64 --d-ff 128 --n-heads 4 \
   --layers 2 --max-len 64 data/sms-spam-full.tsv 500
 cargo run --release -- --cpu --reverse --seq-len 4 5000
+cargo run --release -- --cpu --seq2seq --seq-len 4 --max-len 8 10000
 ```
 
-For MLM and spam, the positional arguments are `[DATA_TSV] [STEPS]`; the
-reversal demo takes only `[STEPS]`. Capacity flags are `--d-model`, `--d-ff`,
+For MLM and spam, the positional arguments are `[DATA_TSV] [STEPS]`; both
+reversal demos take only `[STEPS]`. Capacity flags are `--d-model`, `--d-ff`,
 `--n-heads`, `--layers`, `--max-len`, and `--dropout`; `--lr` overrides the peak
-learning rate and `--seq-len` sets the reversal length. `--n-heads` must divide
-`--d-model`, `--max-len` must be at least four, and reversal requires
-`--max-len >= --seq-len + 2`.
+learning rate. For `--reverse`, `--seq-len` sets the fixed content length and
+`--max-len` must be at least `--seq-len + 2`. For `--seq2seq`, `--seq-len` sets
+the maximum content length and `--max-len` must be at least `--seq-len + 1`.
+`--n-heads` must divide `--d-model`, and `--max-len` must be at least four.
 
 ## Data
 
@@ -142,9 +176,10 @@ cargo test --release
 cargo clippy --all-targets -- -D warnings
 ```
 
-The test suite covers the autograd operations, attention and encoder shapes and
-gradients, vocabulary and masking behavior, checkpointing, early stopping, data
-splitting, and all three training loops.
+The test suite covers the autograd operations, attention and encoder/decoder
+shapes and gradients, causal masking, cross-attention, vocabulary and masking
+behavior, checkpointing, early stopping, data splitting, and all four training
+loops.
 
 ## References
 

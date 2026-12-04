@@ -7,6 +7,10 @@
 //! example; and `reverse.rs` contains a synthetic fixed-length sequence
 //! reversal task that uses the encoder with a per-position classification
 //! head. The generic BERT model lives in the parent `bert` module.
+//!
+//! The argument parser, checkpoint, early-stopping, and dataset-splitting
+//! helpers in this module are also used by the encoder-decoder reversal example
+//! in `crate::seq2seq`.
 
 mod mlm;
 mod reverse;
@@ -90,6 +94,22 @@ impl ModelCapacity {
             n_layers: 2,
             max_len: 16,
             dropout: 0.1,
+        }
+    }
+
+    /// Compact defaults for the encoder-decoder reversal demo.
+    ///
+    /// The toy model is trained one example at a time, so dropout makes the
+    /// already-noisy gradients much harder to fit. The demo starts with
+    /// dropout disabled; pass `--dropout` to regularize a larger run.
+    pub(crate) fn seq2seq_default() -> Self {
+        Self {
+            d_model: 64,
+            d_ff: 128,
+            n_heads: 4,
+            n_layers: 2,
+            max_len: 16,
+            dropout: 0.0,
         }
     }
 
@@ -215,12 +235,14 @@ pub(crate) enum ExampleKind {
     MaskedLanguageModel,
     Spam,
     Reverse,
+    Seq2Seq,
 }
 
 impl ExampleKind {
     fn default_capacity(self) -> ModelCapacity {
         match self {
             Self::Reverse => ModelCapacity::reverse_default(),
+            Self::Seq2Seq => ModelCapacity::seq2seq_default(),
             Self::Spam => ModelCapacity::spam_default(),
             Self::MaskedLanguageModel => ModelCapacity::default(),
         }
@@ -244,7 +266,10 @@ impl ExampleArgs {
         let raw: Vec<String> = env::args()
             .skip(1)
             .filter(|argument| {
-                argument != "--cpu" && argument != "--spam" && argument != "--reverse"
+                argument != "--cpu"
+                    && argument != "--spam"
+                    && argument != "--reverse"
+                    && argument != "--seq2seq"
             })
             .collect();
         let mut capacity = kind.default_capacity();
@@ -298,8 +323,8 @@ impl ExampleArgs {
                     args_learning_rate = Some(learning_rate);
                 }
                 "--seq-len" => {
-                    if kind != ExampleKind::Reverse {
-                        return Err("--seq-len is only used by --reverse".into());
+                    if kind != ExampleKind::Reverse && kind != ExampleKind::Seq2Seq {
+                        return Err("--seq-len is only used by --reverse and --seq2seq".into());
                     }
                     let value = match inline_value {
                         Some(value) => value,
@@ -342,7 +367,7 @@ impl ExampleArgs {
                 };
                 (data_path, steps)
             }
-            ExampleKind::Reverse => {
+            ExampleKind::Reverse | ExampleKind::Seq2Seq => {
                 if positional.len() > 1 {
                     return Err("expected at most one positional argument: [STEPS]".into());
                 }
