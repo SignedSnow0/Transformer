@@ -97,4 +97,4 @@ This documentation combines a **Zensical** guide site with **Rustdoc** API docum
     ```
 
 !!! tip "GitHub Pages Deployment"
-    Pushes to `main` automatically run [.github/workflows/docs.yml](https://github.com/SignedSnow0/Transformer/blob/main/.github/workflows/docs.yml), which builds both Zensical and `cargo doc` (mounted at `/api/`) and publishes the combined static site to the orphan `docs` branch for GitHub Pages.
+    Pushes to `main` automatically run [.github/workflows/docs.yml](https://github.com/SignedSnow0/Transformer/blob/main/.github/workflows/docs.yml), which builds both Zensical and `cargo doc` (mounted at `/api/`), deploys the combined site to GitHub Pages, and mirrors the built output to the orphan `docs` branch.
