@@ -60,6 +60,7 @@ jobs:
           </html>
           EOF
           touch site/.nojekyll
+          echo "transformer.signedsnow0.it" > site/CNAME
 
       - name: Publish to docs branch
         env:

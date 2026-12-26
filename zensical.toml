@@ -1,7 +1,7 @@
 [project]
 site_name = "Transformers from Scratch"
 site_description = "A small, readable Rust implementation of a BERT encoder, an encoder-decoder Transformer, and a reverse-mode autograd engine."
-site_url = "https://signedsnow0.github.io/Transformer/"
+site_url = "https://transformer.signedsnow0.it/"
 repo_url = "https://github.com/SignedSnow0/Transformer"
 repo_name = "SignedSnow0/Transformer"
 edit_uri = "edit/main/docs/"
@@ -21,7 +21,7 @@ nav = [
   ]},
   { "Examples" = "examples.md" },
   { "Datasets" = "datasets.md" },
-  { "API Reference" = "https://signedsnow0.github.io/Transformer/api/" },
+  { "API Reference" = "https://transformer.signedsnow0.it/api/" },
 ]
 
 extra_javascript = [
