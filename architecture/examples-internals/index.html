@@ -1,0 +1,1224 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A small, readable Rust implementation of a BERT encoder, an encoder-decoder Transformer, and a reverse-mode autograd engine.">
+      
+      
+      
+        <link rel="canonical" href="https://transformer.signedsnow0.it/architecture/examples-internals/">
+      
+      
+      
+      
+        <link rel="prev" href="../training/">
+      
+      
+        <link rel="next" href="../../examples/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.1.8">
+    
+    
+      
+        <title>examples & CLI - Transformers from Scratch</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.537d608f.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Transformers from Scratch" class="md-header__button md-logo" aria-label="Transformers from Scratch" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Transformers from Scratch
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              examples & CLI
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun-moon" viewBox="0 0 24 24"><path d="M12 2v2M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715M16 12a4 4 0 0 0-4-4M19 5l-1.256 1.256M20 12h2"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to system preference"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Switch to system preference" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/SignedSnow0/Transformer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SignedSnow0/Transformer
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../getting-started/" class="md-tabs__link">
+        
+  
+  Getting Started
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../" class="md-tabs__link">
+          
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../examples/" class="md-tabs__link">
+        
+  
+  Examples
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../datasets/" class="md-tabs__link">
+        
+  
+  Datasets
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="https://transformer.signedsnow0.it/api/" class="md-tabs__link">
+        
+  
+  API Reference
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Transformers from Scratch" class="md-nav__button md-logo" aria-label="Transformers from Scratch" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    Transformers from Scratch
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/SignedSnow0/Transformer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SignedSnow0/Transformer
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting Started
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Architecture
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_3" id="__nav_3_label" tabindex="">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+            <label class="md-nav__title" for="__nav_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Architecture
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../autograd/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  autograd
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../transformer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  transformer
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../bert/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  bert
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../encoding/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  bert::encoding
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../seq2seq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  seq2seq
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../training/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  training
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  examples & CLI
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  examples & CLI
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#entry-point-srcmainrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Entry Point (<code>src/main.rs</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shared-infrastructure-srcbertexamplesmodrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Shared Infrastructure (<code>src/bert/examples/mod.rs</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#inside-each-example-pipeline" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Inside Each Example Pipeline
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../examples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Examples
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../datasets/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Datasets
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://transformer.signedsnow0.it/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  API Reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#entry-point-srcmainrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Entry Point (<code>src/main.rs</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shared-infrastructure-srcbertexamplesmodrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Shared Infrastructure (<code>src/bert/examples/mod.rs</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#inside-each-example-pipeline" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Inside Each Example Pipeline
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href="../.." class="md-path__link">
+        
+  
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-path__item">
+        <a href="../" class="md-path__link">
+          
+  
+  <span class="md-ellipsis">
+    Architecture
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="examples-cli-training-loops-and-evaluation"><code>examples</code> &amp; CLI — Training Loops and Evaluation<a class="headerlink" href="#examples-cli-training-loops-and-evaluation" title="Permanent link">&para;</a></h1>
+<p>This page documents how the CLI entry point (<a href="../../api/simple_transformer/fn.main.html" target="_blank"><code>src/main.rs</code></a>), shared training helpers (<a href="../../api/simple_transformer/bert/examples/index.html" target="_blank"><code>bert::examples</code></a>), and all four end-to-end example pipelines work internally.</p>
+<hr />
+<h2 id="entry-point-srcmainrs">Entry Point (<code>src/main.rs</code>)<a class="headerlink" href="#entry-point-srcmainrs" title="Permanent link">&para;</a></h2>
+<p><code>main()</code> parses mode flags (<code>--spam</code>, <code>--reverse</code>, <code>--seq2seq</code>, rejecting combinations) and <code>--cpu</code>, checks <code>numr::runtime::wgpu::is_wgpu_available()</code>, prints a fallback notice to <code>stderr</code> if no WebGPU adapter is present, and dispatches one of four generic runners parameterized by either <code>&lt;WgpuRuntime&gt;(&amp;WgpuDevice::new(0))</code> or <code>&lt;CpuRuntime&gt;(&amp;CpuDevice::new())</code>:</p>
+<ul>
+<li><code>bert::examples::run_mlm</code></li>
+<li><code>bert::examples::run_spam</code></li>
+<li><code>bert::examples::run_reverse</code></li>
+<li><code>seq2seq::reverse::run_seq2seq_reverse</code></li>
+</ul>
+<hr />
+<h2 id="shared-infrastructure-srcbertexamplesmodrs">Shared Infrastructure (<code>src/bert/examples/mod.rs</code>)<a class="headerlink" href="#shared-infrastructure-srcbertexamplesmodrs" title="Permanent link">&para;</a></h2>
+<p>All four examples share a common set of utilities:</p>
+<ul>
+<li><strong><code>ExampleArgs</code> &amp; <code>ModelCapacity</code>:</strong> Parses <code>--flag VALUE</code> and <code>--flag=VALUE</code> options (<code>--d-model</code>, <code>--d-ff</code>, <code>--n-heads</code>, <code>--layers</code>, <code>--max-len</code>, <code>--dropout</code>, <code>--lr</code>, <code>--batch-size</code>, <code>--seq-len</code>) plus positional <code>[DATA_TSV] [STEPS]</code> (corpus demos) or <code>[STEPS]</code> (synthetic demos), applying task-specific default capacities and validating constraints (<code>max_len &gt;= 4</code>, <code>n_heads | d_model</code>, <code>dropout in [0, 1)</code>).</li>
+<li><strong><code>Checkpoint&lt;R&gt;</code>:</strong> <code>capture</code> deep-clones each parameter tensor on device (<code>data.clone_deep()</code>); <code>restore</code> writes snapshots back into <code>graph.nodes</code> (which <code>AdamW</code> automatically detects via <code>TensorId</code>).</li>
+<li><strong><code>EarlyStopping</code>:</strong> Tracks <code>best_loss</code> and <code>stale_validations</code>. <code>observe(loss, min_delta, patience)</code> reports <code>(improved, should_stop)</code> where improvement requires <code>loss + min_delta &lt; best_loss</code>.</li>
+<li><strong><code>split_train_validation_test</code>:</strong> Deterministic Fisher-Yates shuffle followed by an 80 / 10 / 10 split (guaranteeing at least 1 validation and 1 test item when <code>total &gt;= 3</code>).</li>
+<li><strong><code>reservoir_sample</code>:</strong> Algorithm R uniform sampling without replacement, used to cap the MLM vocabulary training corpus (<code>20,000</code> pairs) and MLM evaluation sets (<code>512</code> examples).</li>
+</ul>
+<hr />
+<h2 id="inside-each-example-pipeline">Inside Each Example Pipeline<a class="headerlink" href="#inside-each-example-pipeline" title="Permanent link">&para;</a></h2>
+<div class="tabbed-set tabbed-alternate" data-tabs="1:4"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><input id="__tabbed_1_3" name="__tabbed_1" type="radio" /><input id="__tabbed_1_4" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">MLM (<code>bert/examples/mlm.rs</code>)</label><label for="__tabbed_1_2">SMS Spam (<code>bert/examples/spam.rs</code>)</label><label for="__tabbed_1_3">Fixed Reversal (<code>bert/examples/reverse.rs</code>)</label><label for="__tabbed_1_4">Seq2Seq Reversal (<code>seq2seq/reverse.rs</code>)</label></div>
+<div class="tabbed-content">
+<div class="tabbed-block">
+<ol>
+<li><strong>Load &amp; deduplicate:</strong> Reads <code>english&lt;TAB&gt;italian</code> TSV, strips BOM/comments, and drops any pair whose English <strong>or</strong> Italian text was already seen (<code>deduplicate_pairs</code>). Splits 80/10/10 with seed <code>23</code>.</li>
+<li><strong>Vocabulary:</strong> Reservoir-samples up to <code>20,000</code> training pairs (seed <code>21</code>) and builds a <code>30,000</code>-piece <code>WordPiece</code> <code>BertVocab</code>.</li>
+<li><strong>Input packing:</strong> Formats <code>[CLS] English [SEP] Italian [SEP]</code> with <code>token_type_ids = 0</code> on the English segment (including <code>[CLS]</code> and first <code>[SEP]</code>) and <code>1</code> on the Italian segment. Truncates to <code>max_len - 3</code> by splitting budget evenly and redistributing unused slots to English first, then Italian. Encoded training pairs are lazily cached per index.</li>
+<li><strong>80/10/10 masking (<code>apply_token_mask</code>):</strong> Selects each <code>vocab.is_maskable</code> position with probability <code>0.15</code> (forcing at least 1 position if none selected): 80% <code>[MASK]</code>, 10% uniform random non-special token ID, 10% unchanged.</li>
+<li><strong>Loss &amp; step:</strong> Runs <code>model.forward_masked_with_dropout</code> (<code>[M, V]</code>), computes on-device <code>log_softmax(-1)</code> cross-entropy and seed gradient <code>(softmax - one_hot) / M</code>, backpropagates, updates via <code>AdamW</code>, and calls <code>graph.truncate(base_len)</code>.</li>
+<li><strong>Validation &amp; Top-5 metrics:</strong> Evaluates up to <code>512</code> fixed validation examples (seed <code>101</code>) every <code>steps.div_ceil(20)</code> steps with <code>Checkpoint</code> + <code>EarlyStopping</code> (<code>patience = 8</code>, <code>min_delta = 1e-4</code>), restores the best checkpoint, and scores up to <code>512</code> test examples once. Top-5 accuracy runs <code>5</code> iterative <code>argmax</code> rounds on device, masking each picked class by subtracting <code>1e9</code>.</li>
+</ol>
+</div>
+<div class="tabbed-block">
+<ol>
+<li><strong>Load &amp; deduplicate:</strong> Parses <code>ham|spam&lt;TAB&gt;text</code>, deduplicates on exact message text, splits 80/10/10 (seed <code>23</code>), and builds a <code>WordPiece</code> vocab from training messages only.</li>
+<li><strong>Head (<code>SpamHead</code>):</strong> Registered right after <code>Bert</code> parameters (<code>weight: [d_model, 2]</code> initialized <span class="arithmatex">\(\mathcal{N}(0, 0.02)\)</span>, zero <code>bias: [1, 2]</code>). Extracts row <code>0</code> (<code>[CLS]</code>) via <code>graph.narrow(hidden, 0, 0, 1)</code> (no intermediate tanh pooler) and projects to <code>[1, 2]</code> logits.</li>
+<li><strong>Class-weighted loss:</strong> Computes training inverse-frequency weights <span class="arithmatex">\(w_c = N / (2 N_c)\)</span> so average weight is <code>1.0</code>. Backpropagates <code>w[label] * (softmax - one_hot)</code> while logging unweighted loss.</li>
+<li><strong>Full run &amp; threshold sweep:</strong> Runs all requested steps without early stopping. On validation, collects <code>p(spam)</code> across all validation messages, computes Mann-Whitney U <strong>ROC-AUC</strong> (with average ranks for ties), and sweeps a candidate set of <code>0.00..=1.00</code> (step <code>0.01</code>) <strong>plus</strong> every observed validation <code>p(spam)</code> to pick the threshold maximizing F1 (tie-breaking by accuracy, then proximity to <code>0.5</code>).</li>
+<li><strong>Single test pass:</strong> Calls <code>evaluate_spam_at_threshold</code> once on the test split using the final validation threshold.</li>
+</ol>
+</div>
+<div class="tabbed-block">
+<ol>
+<li><strong>Synthetic pool:</strong> Builds a <code>Word</code> vocab over <code>"0".."9"</code> (<code>REVERSE_DIGITS = 10</code>) and rejection-samples up to <code>1,024</code> unique <code>seq_len</code>-length permutations without replacement (seed <code>17</code>), then splits 80/10/10.</li>
+<li><strong>Forward &amp; head (<code>ReverseHead</code>):</strong> Encodes <code>[CLS] d1 ... dL [SEP]</code> (<code>token_type_ids = 0</code>), slices content positions with <code>graph.narrow(hidden, 0, 1, L)</code> (<code>[L, d_model]</code>), and projects via a linear head (<code>[d_model, vocab_size]</code>, <span class="arithmatex">\(\mathcal{N}(0, 0.02)\)</span>) to <code>[L, vocab_size]</code>.</li>
+<li><strong>Loss &amp; evaluation:</strong> Mean cross-entropy over all <code>L</code> content positions against <code>[dL, ..., d1]</code>, with <code>Checkpoint</code> + <code>EarlyStopping</code> (<code>patience = 10</code>). Tracks token accuracy and exact-match accuracy (requiring all <code>L</code> positions correct) on validation and once on test.</li>
+</ol>
+</div>
+<div class="tabbed-block">
+<ol>
+<li><strong>Variable-length synthetic pool:</strong> Samples <code>1,024</code> distinct digit sequences of random length <code>1..=--seq-len</code> (default <code>8</code>, seed <code>17</code>), split 80/10/10. Each example defines <code>source = d1..dL [SEP]</code>, <code>decoder_input = [CLS] dL..d1</code>, and <code>target = dL..d1 [SEP]</code>.</li>
+<li><strong>Mini-batch packing (<code>PackedBatch&lt;R&gt;</code>):</strong> When <code>batch_size &gt; 1</code> (default <code>64</code>), right-pads each batch to <code>seq_len = max_content_len + 1</code>, producing:<ul>
+<li><code>source_mask</code>: <code>[B, 1, 1, seq_len]</code> (<code>0.0</code> valid, <code>-1e9</code> padded).</li>
+<li><code>valid_mask</code>: <code>[B * seq_len]</code> (<code>1.0</code> valid, <code>0.0</code> padded) and <code>valid_tokens</code> total count.</li>
+</ul>
+</li>
+<li><strong>Masked teacher-forced loss (<code>batched_cross_entropy_and_gradient</code>):</strong> Flattens logits to <code>[B * seq_len, V]</code>, multiplies NLL and <code>(softmax - one_hot)</code> by <code>valid_mask</code>, and normalizes by <code>valid_tokens</code> so padded slots contribute exact zero loss and zero gradient.</li>
+<li><strong>Chunked evaluation (<code>EVAL_CHUNK = 128</code>) &amp; batched KV-cached greedy decoding:</strong> Under <code>graph.no_grad</code>, each validation/test chunk computes:<ul>
+<li><strong>Teacher-forced loss &amp; token accuracy</strong> (including <code>[SEP]</code>).</li>
+<li><strong>Autoregressive exact-match accuracy</strong> via <code>greedy_decode_batch</code>: initializes <code>Seq2SeqKvCache</code> from encoder <code>memory</code> and <code>source_mask</code>, starts every row with <code>[CLS]</code>, calls <code>decode_step_cached_batch</code> up to <code>max_content_len + 1</code> times, stops each row when it emits <code>[SEP]</code> or reaches its length bound, and compares generated tokens against <code>example.target_tokens()</code>.</li>
+</ul>
+</li>
+<li><strong>Model selection:</strong> Uses <code>Checkpoint</code> + <code>EarlyStopping</code> (<code>patience = 10</code>, <code>min_delta = 1e-4</code>), restores the best checkpoint, and scores the test split once.</li>
+</ol>
+</div>
+</div>
+</div>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../training/" class="md-footer__link md-footer__link--prev" aria-label="Previous: training">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7M19 12H5"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                training
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../../examples/" class="md-footer__link md-footer__link--next" aria-label="Next: Examples">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Examples
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["content.code.annotate","content.code.copy","content.code.select","content.footnote.tooltips","content.tabs.link","content.tooltips","navigation.footer","navigation.indexes","navigation.instant","navigation.instant.prefetch","navigation.path","navigation.sections","navigation.tabs","navigation.top","navigation.tracking","search.highlight"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.3509a7a6.min.js"></script>
+      
+      
+        <script src="../../javascripts/mathjax.js"></script>
+      
+        <script src="https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js"></script>
+      
+    
+  </body>
+</html>

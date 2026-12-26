@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ELEMENTS_PER_KERNEL"],"fn":["adamw_update_chunk","invalid"],"struct":["AdamW","AdamWConfig","AdamWState","LRSchedule"]};

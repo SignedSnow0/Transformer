@@ -1,0 +1,2 @@
+createSrcSidebar('[["simple_transformer",["",[["autograd",[],["mod.rs"]],["bert",[["examples",[],["mlm.rs","mod.rs","reverse.rs","spam.rs"]]],["encoding.rs","mod.rs"]],["seq2seq",[],["mod.rs","reverse.rs"]],["training",[],["mod.rs"]],["transformer",[],["embedding.rs","mod.rs"]]],["main.rs"]]]]');
+//{"start":19,"fragment_lengths":[274]}

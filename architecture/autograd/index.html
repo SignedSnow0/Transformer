@@ -1,0 +1,1372 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A small, readable Rust implementation of a BERT encoder, an encoder-decoder Transformer, and a reverse-mode autograd engine.">
+      
+      
+      
+        <link rel="canonical" href="https://transformer.signedsnow0.it/architecture/autograd/">
+      
+      
+      
+      
+        <link rel="prev" href="../">
+      
+      
+        <link rel="next" href="../transformer/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.1.8">
+    
+    
+      
+        <title>autograd - Transformers from Scratch</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.537d608f.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Transformers from Scratch" class="md-header__button md-logo" aria-label="Transformers from Scratch" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Transformers from Scratch
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              autograd
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun-moon" viewBox="0 0 24 24"><path d="M12 2v2M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715M16 12a4 4 0 0 0-4-4M19 5l-1.256 1.256M20 12h2"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to system preference"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Switch to system preference" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/SignedSnow0/Transformer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SignedSnow0/Transformer
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../getting-started/" class="md-tabs__link">
+        
+  
+  Getting Started
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../" class="md-tabs__link">
+          
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../examples/" class="md-tabs__link">
+        
+  
+  Examples
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../datasets/" class="md-tabs__link">
+        
+  
+  Datasets
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="https://transformer.signedsnow0.it/api/" class="md-tabs__link">
+        
+  
+  API Reference
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Transformers from Scratch" class="md-nav__button md-logo" aria-label="Transformers from Scratch" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    Transformers from Scratch
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/SignedSnow0/Transformer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SignedSnow0/Transformer
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting Started
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Architecture
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_3" id="__nav_3_label" tabindex="">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+            <label class="md-nav__title" for="__nav_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Architecture
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  autograd
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  autograd
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#core-data-structures" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Core Data Structures
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tape-lifecycle-memory-reuse" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Tape Lifecycle &amp; Memory Reuse
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#backward-pass-broadcast-reduction" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Backward Pass &amp; Broadcast Reduction
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#operation-reference-forward-kernels-backward" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        <code>Operation</code> Reference (Forward, Kernels &amp; Backward)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#utility-helpers-on-graph" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Utility Helpers on <code>Graph</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../transformer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  transformer
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../bert/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  bert
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../encoding/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  bert::encoding
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../seq2seq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  seq2seq
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../training/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  training
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../examples-internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  examples & CLI
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../examples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Examples
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../datasets/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Datasets
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://transformer.signedsnow0.it/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  API Reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#core-data-structures" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Core Data Structures
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tape-lifecycle-memory-reuse" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Tape Lifecycle &amp; Memory Reuse
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#backward-pass-broadcast-reduction" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Backward Pass &amp; Broadcast Reduction
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#operation-reference-forward-kernels-backward" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        <code>Operation</code> Reference (Forward, Kernels &amp; Backward)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#utility-helpers-on-graph" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Utility Helpers on <code>Graph</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href="../.." class="md-path__link">
+        
+  
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-path__item">
+        <a href="../" class="md-path__link">
+          
+  
+  <span class="md-ellipsis">
+    Architecture
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="autograd-reverse-mode-computational-graph"><code>autograd</code> — Reverse-Mode Computational Graph<a class="headerlink" href="#autograd-reverse-mode-computational-graph" title="Permanent link">&para;</a></h1>
+<p>The <a href="../../api/simple_transformer/autograd/index.html" target="_blank"><code>autograd</code></a> module (<code>src/autograd/mod.rs</code>) implements a tape-based reverse-mode automatic differentiation engine generic over any <code>numr</code> runtime (<code>CpuRuntime</code> or <code>WgpuRuntime</code>).</p>
+<hr />
+<h2 id="core-data-structures">Core Data Structures<a class="headerlink" href="#core-data-structures" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong><code>NodeId = usize</code></strong> — Index into <code>Graph::nodes</code>, returned by every builder method.</li>
+<li><strong><code>Node&lt;R&gt;</code></strong> — One entry on the tape:</li>
+<li><code>data: Tensor&lt;R&gt;</code> — Forward pass output tensor on the active device.</li>
+<li><code>grad: Option&lt;Tensor&lt;R&gt;&gt;</code> — Lazily allocated accumulated gradient (<code>None</code> until first upstream contribution).</li>
+<li><code>op: Option&lt;Operation&lt;R&gt;&gt;</code> — Producing operation (<code>None</code> for leaf variables or nodes built inside <code>no_grad</code>).</li>
+<li><strong><code>Graph&lt;R&gt;</code></strong> — Owns the tape (<code>nodes: Vec&lt;Node&lt;R&gt;&gt;</code>), <code>grad_enabled: bool</code>, and two lazily grown on-device caches:</li>
+<li><code>cached_positions: Option&lt;Tensor&lt;R&gt;&gt;</code> — 1-D <code>i64</code> tensor <code>[0, 1, ..., cap - 1]</code> (<code>cap &gt;= 16</code>).</li>
+<li><code>cached_causal_mask: Option&lt;Tensor&lt;R&gt;&gt;</code> — <code>[1, cap, cap]</code> <code>f32</code> additive upper-triangular mask (<code>0.0</code> for <code>col &lt;= row</code>, <code>-1e9</code> for <code>col &gt; row</code>).</li>
+</ul>
+<hr />
+<h2 id="tape-lifecycle-memory-reuse">Tape Lifecycle &amp; Memory Reuse<a class="headerlink" href="#tape-lifecycle-memory-reuse" title="Permanent link">&para;</a></h2>
+<pre class="mermaid"><code>flowchart LR
+    P["1. Register parameters&lt;br/&gt;nodes[0..base_len]&lt;br/&gt;(op = None)"] --&gt; F["2. Forward pass&lt;br/&gt;push_node appends intermediates&lt;br/&gt;nodes[base_len..]"]
+    F --&gt; B["3. backward_with_grad&lt;br/&gt;walk output..=0 in reverse&lt;br/&gt;accumulate into Node::grad"]
+    B --&gt; O["4. AdamW::step &amp; zero_grad&lt;br/&gt;update nodes[0..base_len]"]
+    O --&gt; T["5. Graph::truncate(base_len)&lt;br/&gt;drop intermediates,&lt;br/&gt;keep params &amp; device caches"]
+    T --&gt; F</code></pre>
+<ol>
+<li><strong>Parameter prefix:</strong> Model weights are registered first via <code>Graph::variable</code>, which always inserts a leaf node (<code>op: None</code>). They occupy a contiguous prefix <code>nodes[0..base_len]</code>.</li>
+<li><strong>Forward tape recording:</strong> Operations call <code>push_node(data, op)</code>, which stores <code>op</code> only when <code>grad_enabled == true</code>. Operations with backward payloads (<code>Dropout</code>, <code>EmbeddingLookup</code>, <code>Reshape</code>, <code>FusedAddLayerNorm</code>, <code>Concat</code>) also skip constructing those payloads when <code>grad_enabled == false</code>.</li>
+<li><strong>Evaluation mode (<code>Graph::no_grad</code>):</strong> Temporarily sets <code>grad_enabled = false</code>, executes a closure, and restores the prior flag (nestable).</li>
+<li><strong>Graph reuse (<code>Graph::truncate(base_len)</code>):</strong> After each training or evaluation step, all intermediate nodes are dropped while keeping model parameters, <code>cached_positions</code>, and <code>cached_causal_mask</code> resident on the device.</li>
+</ol>
+<hr />
+<h2 id="backward-pass-broadcast-reduction">Backward Pass &amp; Broadcast Reduction<a class="headerlink" href="#backward-pass-broadcast-reduction" title="Permanent link">&para;</a></h2>
+<p><code>Graph::backward_with_grad(output, seed_grad)</code> writes <code>Some(seed_grad)</code> into <code>nodes[output].grad</code> and iterates <code>for i in (0..=output).rev()</code>:</p>
+<ul>
+<li>Nodes with <code>grad == None</code> or <code>op == None</code> are skipped.</li>
+<li>Gradients are accumulated lazily via <code>accumulate_grad</code>: the first contribution is stored directly (<code>Some(grad)</code>), avoiding zero-tensor initialization; subsequent contributions add into the existing tensor.</li>
+<li>Whenever a forward op broadcast an input (such as bias addition or batched matrix multiplication), <code>reduce_broadcast(grad, target_shape)</code> reduces the gradient back to <code>target_shape</code>:</li>
+<li>Fast path returns <code>grad.clone()</code> if shapes already match.</li>
+<li>Leading extra axes are summed out along axis <code>0</code> (<code>sum(&amp;[0], false)</code>).</li>
+<li>Any axis where <code>target_dim == 1</code> and <code>grad_dim &gt; 1</code> is summed with <code>keepdim = true</code>.</li>
+</ul>
+<hr />
+<h2 id="operation-reference-forward-kernels-backward"><code>Operation</code> Reference (Forward, Kernels &amp; Backward)<a class="headerlink" href="#operation-reference-forward-kernels-backward" title="Permanent link">&para;</a></h2>
+<p>Let <span class="arithmatex">\(G = \partial L / \partial y\)</span> denote the upstream gradient at the current node.</p>
+<table>
+<thead>
+<tr>
+<th>Variant</th>
+<th>Forward (<code>numr</code> kernel / op)</th>
+<th>Cached for backward</th>
+<th>Backward derivative</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Sum(a, b)</code></td>
+<td><code>a.add(b)</code></td>
+<td>—</td>
+<td><span class="arithmatex">\(\text{reduce}(G, a)\)</span>, <span class="arithmatex">\(\text{reduce}(G, b)\)</span></td>
+</tr>
+<tr>
+<td><code>AddConst(a)</code></td>
+<td><code>a.add(constant)</code> (e.g. masks)</td>
+<td>—</td>
+<td><span class="arithmatex">\(\text{reduce}(G, a)\)</span> only; constant gets no gradient</td>
+</tr>
+<tr>
+<td><code>Mul(a, b)</code></td>
+<td><code>a.mul(b)</code></td>
+<td>—</td>
+<td><span class="arithmatex">\(\text{reduce}(G \odot b, a)\)</span>, <span class="arithmatex">\(\text{reduce}(a \odot G, b)\)</span></td>
+</tr>
+<tr>
+<td><code>MulScalar(a, s)</code></td>
+<td><code>a.mul_scalar(s)</code></td>
+<td><code>s: f64</code></td>
+<td><span class="arithmatex">\(G \cdot s\)</span></td>
+</tr>
+<tr>
+<td><code>MatMul(a, b)</code></td>
+<td><code>a.matmul(b)</code> on last 2 dims</td>
+<td>—</td>
+<td><span class="arithmatex">\(\text{reduce}(G b^\top, a)\)</span>, <span class="arithmatex">\(\text{reduce}(a^\top G, b)\)</span></td>
+</tr>
+<tr>
+<td><code>MatMulTransposeB(a, b)</code></td>
+<td><code>a.matmul(&amp;b^T)</code></td>
+<td>—</td>
+<td><span class="arithmatex">\(\text{reduce}(G b, a)\)</span>, <span class="arithmatex">\(\text{reduce}(G^\top a, b)\)</span></td>
+</tr>
+<tr>
+<td><code>Linear(x, w, b)</code></td>
+<td><code>client.matmul_bias</code> (flattens leading dims if rank &gt; 2)</td>
+<td>—</td>
+<td><span class="arithmatex">\(G_{2\text{D}} w^\top\)</span>, <span class="arithmatex">\(x_{2\text{D}}^\top G_{2\text{D}}\)</span>, <span class="arithmatex">\(\sum_0 G_{2\text{D}}\)</span></td>
+</tr>
+<tr>
+<td><code>LinearGelu(x, w, b)</code></td>
+<td><code>client.matmul_bias_activation(..., GELU)</code></td>
+<td>—</td>
+<td><code>client.matmul_bias_activation_bwd(..., GELU)</code></td>
+</tr>
+<tr>
+<td><code>SoftMax(a)</code></td>
+<td><code>a.softmax(-1)</code></td>
+<td>— <em>(reuses node <code>data</code>)</em></td>
+<td><code>client.softmax_bwd(&amp;G, softmax_out, -1)</code></td>
+</tr>
+<tr>
+<td><code>Gelu(a)</code></td>
+<td><code>a.gelu()</code> (tanh approx.)</td>
+<td>—</td>
+<td>Explicit derivative of <span class="arithmatex">\(0.5x(1+\tanh(\sqrt{2/\pi}(x+0.044715x^3)))\)</span></td>
+</tr>
+<tr>
+<td><code>Dropout(a, mask)</code></td>
+<td>Host RNG inverted mask (<code>0</code> or <span class="arithmatex">\(\frac{1}{1-p}\)</span>), <code>a.mul(&amp;mask)</code></td>
+<td><code>mask: Tensor&lt;R&gt;</code></td>
+<td><span class="arithmatex">\(G \odot \text{mask}\)</span> (short-circuits when <span class="arithmatex">\(p = 0\)</span>)</td>
+</tr>
+<tr>
+<td><code>EmbeddingLookup(t, idx, shape)</code></td>
+<td><code>client.embedding_lookup(&amp;t, &amp;idx_1d)</code></td>
+<td><code>flat_indices</code>, <code>index_shape</code></td>
+<td>On-device <code>client.scatter_reduce(..., Sum, include_self)</code> into <code>nodes[t].grad</code></td>
+</tr>
+<tr>
+<td><code>Transpose(a, d0, d1)</code></td>
+<td><code>a.transpose(d0, d1).contiguous()</code></td>
+<td><code>d0</code>, <code>d1</code></td>
+<td><code>G.transpose(d0, d1).contiguous()</code></td>
+</tr>
+<tr>
+<td><code>Reshape(a, in_shape)</code></td>
+<td><code>ensure_contiguous(a).reshape(out)</code></td>
+<td><code>input_shape</code></td>
+<td><code>ensure_contiguous(G).reshape(&amp;input_shape)</code></td>
+</tr>
+<tr>
+<td><code>Narrow(a, dim, off, len)</code></td>
+<td><code>a.narrow(dim, off, len).contiguous()</code></td>
+<td><code>dim</code>, <code>off</code>, <code>len</code></td>
+<td>Pads <code>G</code> with zero tensors before/after along <code>dim</code> via <code>Tensor::cat</code></td>
+</tr>
+<tr>
+<td><code>LayerNorm(x, g, b, eps)</code></td>
+<td><code>client.layer_norm(x, g_1d, b_1d, eps)</code></td>
+<td><code>eps</code></td>
+<td><code>client.fused_add_layer_norm_bwd(&amp;G, x, g_1d, b_1d, eps)</code></td>
+</tr>
+<tr>
+<td><code>FusedAddLayerNorm(x, r, g, b, eps, pre)</code></td>
+<td><code>client.fused_add_layer_norm</code> <span class="arithmatex">\(\rightarrow (\text{out}, x+r)\)</span></td>
+<td><code>eps</code>, <code>pre_norm</code></td>
+<td><code>fused_add_layer_norm_bwd</code> on <code>pre_norm</code>; sends <span class="arithmatex">\(d_{\text{pre}}\)</span> to both <code>x</code> and <code>r</code></td>
+</tr>
+<tr>
+<td><code>Concat(inputs, dim)</code></td>
+<td><code>Tensor::cat(&amp;tensors, dim)</code></td>
+<td><code>inputs</code>, <code>dim</code></td>
+<td>Slices <code>G</code> back with <code>narrow(dim, offset, len)</code> per input</td>
+</tr>
+</tbody>
+</table>
+<div class="admonition note">
+<p class="admonition-title">Bias and normalization shape normalization</p>
+<p>Private helper <code>as_1d(tensor, len)</code> lets biases, <span class="arithmatex">\(\gamma\)</span>, and <span class="arithmatex">\(\beta\)</span> parameters be stored as <code>[1, N]</code> or <code>[N]</code> while always passing 1-D <code>[N]</code> tensors to <code>numr</code>'s fused kernels, and reshaping their gradients back during backward.</p>
+</div>
+<hr />
+<h2 id="utility-helpers-on-graph">Utility Helpers on <code>Graph</code><a class="headerlink" href="#utility-helpers-on-graph" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong><code>positions_tensor(device, len)</code></strong> — Returns a <code>[len]</code> <code>i64</code> tensor <code>[0..len)</code> sliced from <code>cached_positions</code> (rebuilding only if <code>len</code> exceeds current capacity).</li>
+<li><strong><code>causal_mask_tensor(device, len, batched)</code></strong> — Slices <code>[1, len, len]</code> (unbatched) or reshapes to <code>[1, 1, len, len]</code> (batched) from <code>cached_causal_mask</code>.</li>
+<li><strong><code>gather_rows(x, positions)</code></strong> — Validates <code>x</code> is 2-D <code>[rows, width]</code>, converts <code>positions</code> to 1-D <code>i64</code>, and delegates to <code>embedding_lookup</code> so gradients scatter-add back to the selected rows. Used by <code>Bert::forward_masked_with_dropout</code> to project only masked token positions.</li>
+</ul>
+<p>Loss functions are intentionally <strong>not</strong> part of <code>autograd</code>; each task computes its own loss and seed gradient on device and passes the seed to <a href="../../api/simple_transformer/autograd/struct.Graph.html" target="_blank"><code>Graph::backward_with_grad</code></a>.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../" class="md-footer__link md-footer__link--prev" aria-label="Previous: Architecture Overview">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7M19 12H5"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Architecture Overview
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../transformer/" class="md-footer__link md-footer__link--next" aria-label="Next: transformer">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                transformer
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["content.code.annotate","content.code.copy","content.code.select","content.footnote.tooltips","content.tabs.link","content.tooltips","navigation.footer","navigation.indexes","navigation.instant","navigation.instant.prefetch","navigation.path","navigation.sections","navigation.tabs","navigation.top","navigation.tracking","search.highlight"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.3509a7a6.min.js"></script>
+      
+      
+        <script src="../../javascripts/mathjax.js"></script>
+      
+        <script src="https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js"></script>
+      
+    
+  </body>
+</html>
