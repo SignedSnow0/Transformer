@@ -1,0 +1,409 @@
+% This must be in the first 5 lines to tell arXiv to use pdfLaTeX, which is strongly recommended.
+\pdfoutput=1
+% In particular, the hyperref package requires pdfLaTeX in order to break URLs across lines.
+
+\documentclass[11pt]{article}
+
+% Remove the "review" option to generate the final version.
+\usepackage[]{zpja}
+
+% Standard package includes
+\usepackage{times}
+\usepackage{latexsym}
+
+% For proper rendering and hyphenation of words containing Latin characters (including in bib files)
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% CUSTOM PACKAGES
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{mathtools}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% TABLES, FIGURES, CHARTS...
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,calc,arrows.meta,positioning,fit}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{booktabs}
+\usepackage[normalem]{ulem}
+\useunder{\uline}{\ul}{}
+\usepackage{float}
+\usepackage{pgfplots}
+\pgfplotsset{
+    compat=1.14,
+    every non boxed x axis/.append style={x axis line style=-},
+    every non boxed y axis/.append style={y axis line style=-}
+}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% MACROS
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\newcommand{\todo}[1]{{\color{red}\textbf{[[TODO: #1]]}}}
+\newcommand{\BigO}[1]{\ensuremath{\operatorname{O}\bigl(#1\bigr)}}
+\providecommand{\softmax}{\operatorname{softmax}}
+\DeclareMathOperator{\LayerNorm}{LayerNorm}
+\DeclareMathOperator{\GELU}{GELU}
+\DeclareMathOperator{\Attention}{Attention}
+\DeclareMathOperator{\MHA}{MHA}
+\DeclareMathOperator{\FFN}{FFN}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% OTHERS
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\urlstyle{same}
+\usepackage{enumitem}
+\setlength{\emergencystretch}{1.5em}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% TITLE SETUP
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\title{Reinvent the wheel: Transformers}
+
+\author{
+    Claudio Marchini \\
+    \texttt{xmarchc00@fit.vut.cz} \\
+    \And
+    Martin Dočekal \\
+    \texttt{idocekal@fit.vut.cz}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+The text assignment is: ``Implement the whole Transformer (encoder and decoder) and use it on data of your choice (a toy example is good enough). Only simple primitives (e.g., linear transformation) can be reused to implement your model.''
+Furthermore, the models have been fully trained on simple datasets and tested in four different use cases (one Seq2Seq and three BERT-only) separately. This report explains in detail the implementation of each main module, training datasets, and outcomes of the project, concluding with comparisons against real-world baselines.
+\end{abstract}
+
+\section{Introduction}
+The Transformer architecture~\citep{vaswani2017attention} and bidirectional masked pretraining~\citep{devlin2019bert} form the backbone of contemporary state of the art LLMs.
+The main focus of this project is to reimplement ``from scratch'' the blocks that compose this architecture using only simple math libraries. This decision allows to gather detailed knowledge into each system and their inner workings, with the possibility of simple extension or modification into each component to fine-tune the model to different use cases.\newline
+The project is better suited for a fast, type-safe and modern language, so we decided to use Rust as the language of choice. Since the philosophy of the project is to implement everything from scratch, the only two dependencies used are \textbf{rand}~\citep{rust_rand_docs} (for random number generation) and \textbf{numr}~\citep{numr_github} (for GPU kernels). In particular, numr supports different backends, such as CPU, CUDA and WGPU; the project decided to support both WGPU for fast GPU-accelerated operations and CPU as a base test case.
+
+\section{Task Definition}
+\label{sec:task}
+
+To validate all the components of the stack four different tasks have been implemented with focus in different parts of the system. A simple summary of the four tasks is presented in Figure~\ref{fig:tasks}.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    font=\small,
+    box/.style={draw, rounded corners=2pt, minimum height=0.72cm, inner xsep=6pt, align=center, fill=gray!8},
+    tasktitle/.style={font=\small\bfseries, anchor=west},
+    arr/.style={-{Stealth[length=2.2mm]}, thick}
+]
+% Row 1: Fixed Reversal
+\node[tasktitle] at (0, 3.0) {(a) Fixed-Length Reversal (\texttt{--reverse})};
+\node[box, anchor=west] (r1in) at (0, 2.35) {\texttt{[CLS]} $d_1\; d_2\; d_3\; d_4$ \texttt{[SEP]}};
+\node[box, fill=blue!10, right=0.55cm of r1in] (r1m) {BERT Encoder + Linear Head};
+\node[box, fill=green!10, right=0.55cm of r1m] (r1out) {$d_4\; d_3\; d_2\; d_1$ (parallel)};
+\draw[arr] (r1in) -- (r1m);
+\draw[arr] (r1m) -- (r1out);
+
+% Row 2: Seq2Seq Reversal
+\node[tasktitle] at (0, 1.55) {(b) Variable-Length Reversal (\texttt{--seq2seq})};
+\node[box, anchor=west] (r2in) at (0, 0.90) {Src: $d_1 \dots d_L$ \texttt{[SEP]}};
+\node[box, fill=blue!10, right=0.55cm of r2in] (r2m) {Encoder--Decoder (KV Cache)};
+\node[box, fill=green!10, right=0.55cm of r2m] (r2out) {\texttt{[CLS]} $\to d_L \dots d_1$ \texttt{[SEP]} (autoregressive)};
+\draw[arr] (r2in) -- (r2m);
+\draw[arr] (r2m) -- (r2out);
+
+% Row 3: SMS Spam
+\node[tasktitle] at (0, 0.10) {(c) SMS Spam Classification (\texttt{--spam})};
+\node[box, anchor=west] (r3in) at (0, -0.55) {\texttt{[CLS]} $w_1 \dots w_T$ \texttt{[SEP]}};
+\node[box, fill=blue!10, right=0.55cm of r3in] (r3m) {BERT Encoder ($\mathbf{h}_{\texttt{[CLS]}}$)};
+\node[box, fill=green!10, right=0.55cm of r3m] (r3out) {$P(\text{spam}\mid \mathbf{x}) \ge \tau^{\star} \in \{\text{ham}, \text{spam}\}$};
+\draw[arr] (r3in) -- (r3m);
+\draw[arr] (r3m) -- (r3out);
+
+% Row 4: Bilingual MLM
+\node[tasktitle] at (0, -1.35) {(d) Bilingual Masked Language Modelling (default)};
+\node[box, anchor=west] (r4in) at (0, -2.00) {\texttt{[CLS]} $e_1 \dots \texttt{[MASK]} \dots$ \texttt{[SEP]} $i_1 \dots \texttt{[MASK]} \dots$ \texttt{[SEP]}};
+\node[box, fill=blue!10, right=0.55cm of r4in] (r4m) {BERT + Tied MLM Head};
+\node[box, fill=green!10, right=0.55cm of r4m] (r4out) {Masked token logits $\in \mathbb{R}^{M \times |\mathcal{V}|}$};
+\draw[arr] (r4in) -- (r4m);
+\draw[arr] (r4m) -- (r4out);
+\end{tikzpicture}%
+}
+\caption{Input--output formulations of the four implemented NLP and sequence-modelling tasks.}
+\label{fig:tasks}
+\end{figure*}
+
+\paragraph{Task 1: Seq2Seq Sequence Reversal.}
+Given a variable-length source numeric sequence $\mathbf{s} = (d_1, \dots, d_L, \texttt{[SEP]})$ with $L \in \{1, \dots, L_{\max}\}$, an encoder-decoder model estimates the joint conditional probability
+\begin{equation}
+    P(\mathbf{y} \mid \mathbf{s}) = \prod_{t=1}^{L+1} P(y_t \mid \mathbf{y}_{<t}, \mathbf{s}),
+\end{equation}
+where $\mathbf{y} = (d_L, \dots, d_1, \texttt{[SEP]})$ with start token $y_0 = \texttt{[CLS]}$.
+At inference time, the model generates tokens greedily from its own predictions until emitting \texttt{[SEP]}.
+This example focuses on a Seq2Seq model combining both encoder and decoder blocks.
+
+\paragraph{Task 2: Fixed Reversal.}
+Given a synthetic sequence of $L$ digits formatted as \texttt{[CLS]} $d_1 \dots d_L$ \texttt{[SEP]}, an encoder stack predicts the reversed digits $(d_L, \dots, d_1)$ simultaneously at the $L$ content positions.
+This test focuses on bidirectional self-attention and learned absolute positional encodings for a BERT model.
+
+\paragraph{Task 3: SMS Spam Classification.}
+Given a short message with subwords $\mathbf{w} = (w_1, \dots, w_T)$ packed as $\texttt{[CLS]}\;\mathbf{w}\;\texttt{[SEP]}$, the model predicts a binary sentiment classifier $y \in \{\text{ham}, \text{spam}\}$.
+Classification applies a validation-tuned threshold $\tau^{\star}$ to $P(\text{spam} \mid \mathbf{s})$ to maximize spam $F_1$.
+This test is one of the classic use cases for BERT models.
+
+\paragraph{Task 4: Bilingual Masked Language Modelling.}
+Given an English--Italian pair with English tokens $\mathbf{e} = (e_1, \dots, e_p)$ and Italian tokens $\mathbf{i} = (i_1, \dots, i_q)$, we pack the input as $\texttt{[CLS]}\;\mathbf{e}\;\texttt{[SEP]}\;\mathbf{i}\;\texttt{[SEP]}$ with additional segment IDs $0$ on the first segment and $1$ on the second segment.
+A subset $\mathcal{M}$ of content positions is corrupted following the classic 80/10/10 masking rule of~\citet{devlin2019bert}, for MLM training. The model predicts the original token at each $m \in \mathcal{M}$.
+This task is a good example of a more complex BERT use case.
+
+\section{Method}
+\label{sec:method}
+
+For simplicity, the implementation section is divided into subsections for each module in the source code, ordered bottom-up by dependency.
+
+\subsection{Autograd Engine}
+\label{sec:autograd}
+The autograd module is the core of the project: it records and dispatches operations and computes gradients for training.
+
+Our \texttt{autograd} module implements a tape-based computational graph $\mathcal{G}$ storing each node's tensor $\mathbf{X}_i$, gradient $\mathbf{G}_i$, and operation $\mathrm{op}_i$, generic over the \texttt{numr} CPU (\texttt{CpuRuntime}) and WebGPU (\texttt{WgpuRuntime}) runtimes.
+Trainable parameters are registered as leaf nodes ($\mathrm{op}_i = \varnothing$), while forward operations append intermediate nodes.
+
+Given a scalar loss node $o$ and upstream seed gradient $\mathbf{G}_o = \partial \mathcal{L} / \partial \mathbf{X}_o$, reverse-mode differentiation iterates $i = o, o-1, \dots, 0$ and accumulates local vector--Jacobian products into input nodes lazily (allocating $\mathbf{G}_j$ only upon first contribution).
+Whenever a forward operation broadcasts an input tensor, the upstream gradient is reduced back to the input shape by summing out leading broadcast axes and keeping size-1 broadcast dimensions.
+After each optimizer step, \texttt{Graph::truncate}($N_{\text{param}}$) drops all intermediate activations while preserving parameter tensors and two device-resident caches: the 1-D position index tensor $[0, \dots, C-1]$ and the additive causal mask $\mathbf{M}_{\text{causal}} \in \mathbb{R}^{1 \times C \times C}$.
+
+To maximize GPU performance and minimize WebGPU kernel-launch overhead, the library exposes 18 coarse-grained operations backed by fused \texttt{numr} kernels.
+A complete table of operations and their backward rules appears in Appendix~\ref{app:autograd-ops}.
+
+\subsection{Transformer Building Blocks}
+\label{sec:blocks}
+
+\paragraph{Multi-Head Attention.}
+The first common Transformer block is multi-head scaled dot-product attention, which both parallelizes projections across subspaces and improves model quality.
+
+Attention outputs are computed in a single batched pass:
+\begin{align}
+    \mathbf{A}^{(k)} &= \softmax\!\left(\frac{\mathbf{Q}^{(k)} {\mathbf{K}^{(k)}}^\top}{\sqrt{d_h}} + \mathbf{M}\right), \\
+    \mathbf{H}^{(k)} &= \mathrm{Drop}\!\bigl(\mathbf{A}^{(k)}\bigr)\mathbf{V}^{(k)},
+\end{align}
+followed by head concatenation and output projection:
+\begin{equation}
+    \MHA(\mathbf{Q}, \mathbf{M}) = \bigl[\mathbf{H}^{(1)} \Vert \dots \Vert \mathbf{H}^{(h)}\bigr]\mathbf{W}_O + \mathbf{1}\mathbf{b}_O^\top.
+\end{equation}
+The additive mask $\mathbf{M}$ supports three regimes:
+\begin{enumerate}[label=(\roman*),noitemsep]
+    \item $\mathbf{M} = \mathbf{0}$ for bidirectional self-attention,
+    \item $M_{ij} = -10^9$ for $j > i$ (and $0$ otherwise) for causal self-attention, and
+    \item broadcast padding masks $\mathbf{M}_{\text{pad}}$ of shape $B \times 1 \times 1 \times T_m$ with $-10^9$ on padded source columns.
+\end{enumerate}
+
+\paragraph{Post-LayerNorm Blocks.}
+Following~\citet{vaswani2017attention} and~\citet{devlin2019bert}, every block applies post-LayerNorm ($\mathrm{LN}$) and a position-wise feed-forward network with tanh-approximated GELU ($\kappa = \sqrt{2/\pi}$):
+\begin{align}
+    \GELU(x) &= \tfrac{x}{2}\bigl(1 + \tanh(\kappa(x + 0.044715 x^3))\bigr), \\
+    \FFN(\mathbf{X}) &= \GELU(\mathbf{X}\mathbf{W}_1 + \mathbf{1}\mathbf{b}_1^\top)\mathbf{W}_2 + \mathbf{1}\mathbf{b}_2^\top.
+\end{align}
+With these blocks defined, an encoder layer computes
+\begin{align}
+    \mathbf{X}_1 &= \mathrm{LN}\!\bigl(\mathbf{X} + \mathrm{Drop}(\MHA_{\text{self}}(\mathbf{X}, \mathbf{X}))\bigr), \\
+    \mathbf{X}_{\text{out}} &= \mathrm{LN}\!\bigl(\mathbf{X}_1 + \mathrm{Drop}(\FFN(\mathbf{X}_1))\bigr),
+\end{align}
+and a decoder layer computes
+\begin{align}
+    \mathbf{Z}_1 &= \mathrm{LN}\!\bigl(\mathbf{Z} + \mathrm{Drop}(\MHA_{\text{causal}}(\mathbf{Z}, \mathbf{Z}))\bigr), \\
+    \mathbf{Z}_2 &= \mathrm{LN}\!\bigl(\mathbf{Z}_1 + \mathrm{Drop}(\MHA_{\text{cross}}(\mathbf{Z}_1, \mathbf{E}))\bigr), \\
+    \mathbf{Z}_{\text{out}} &= \mathrm{LN}\!\bigl(\mathbf{Z}_2 + \mathrm{Drop}(\FFN(\mathbf{Z}_2))\bigr).
+\end{align}
+Dropout ($\mathrm{Drop}$) uses inverted scaling $1/(1-p)$ during training and is bypassed when \texttt{training = false}.
+
+\subsection{BERT Encoder, WordPiece, and Task Heads}
+\label{sec:bert}
+
+\paragraph{Embeddings and Encoder Stack.}
+The token embeddings used for the BERT examples sum three learned components:
+\begin{enumerate}[label=(\roman*),noitemsep]
+    \item token IDs from tokenization,
+    \item positional encoding IDs, and
+    \item segment encoding IDs,
+\end{enumerate}
+combined before LayerNorm and dropout as
+\begin{equation}
+    \mathbf{E}_{\text{tok}}[\mathbf{s}] + \mathbf{E}_{\text{pos}}[0{:}T] + \mathbf{E}_{\text{seg}}[\mathbf{u}].
+\end{equation}
+Vocabulary IDs are built with three strategies:
+\begin{enumerate}[label=(\roman*),noitemsep]
+    \item whole-word lookup,
+    \item Byte-Pair Encoding with \texttt{</w>} markers, and
+    \item WordPiece~\citep{wu2016wordpiece} with \texttt{\#\#} continuation prefixes.
+\end{enumerate}
+
+\subsection{AdamW and Learning-Rate Schedule}
+\label{sec:adamw}
+
+The final component is the decoupled AdamW optimizer~\citep{loshchilov2019decoupled}, a modern replacement for standard SGD that converges faster and is less sensitive to noisy gradients and learning-rate scaling.
+The optimizer uses the gradient $\mathbf{g}_t$ and first and second order momentums $\mathbf{m}, \mathbf{v}$ to compute the new parameters.
+\begin{align}
+    \mathbf{m}_t &= \beta_1 \mathbf{m}_{t-1} + (1 - \beta_1)\mathbf{g}_t, \\
+    \mathbf{v}_t &= \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2)(\mathbf{g}_t \odot \mathbf{g}_t), \\
+    \hat{\mathbf{m}}_t &= \frac{\mathbf{m}_t}{1 - \beta_1^t}, \qquad \hat{\mathbf{v}}_t = \frac{\mathbf{v}_t}{1 - \beta_2^t}, \\
+    \boldsymbol{\theta}_t &= (1 - \eta_t \lambda)\boldsymbol{\theta}_{t-1} - \eta_t \frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \varepsilon}.
+\end{align}
+The learning rate $\eta_t$ follows linear warmup for $T_w$ steps followed by cosine decay to $r_{\min}\eta_{\text{peak}}$:
+\begin{equation}
+    \eta_t =
+    \begin{cases}
+        \eta_{\text{peak}}\, t / T_w, & t \le T_w, \\[4pt]
+        \eta_{\text{peak}}\bigl(r_{\min} + (1 - r_{\min}) c_t\bigr), & t > T_w,
+    \end{cases}
+\end{equation}
+where $c_t = \tfrac{1}{2}\bigl(1 + \cos(\pi \rho_t)\bigr)$ and $\rho_t = \min\!\bigl(1, (t - T_w)/(T - T_w)\bigr)$.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Datasets.}
+Every corpus is deduplicated before a deterministic shuffle and an 80/10/10 train, validation, and test split; subword vocabularies are learned strictly from the training split:
+\begin{itemize}[noitemsep]
+    \item \textbf{Fixed \& Variable Sequence Reversal:} 1,024 unique digit permutations over $\{0,\dots,9\}$ (820 train, 102 validation, 102 test), length $L=4$ for \texttt{--reverse} and $L \in [1, 8]$ for \texttt{--seq2seq}, with a 15-token word-level vocabulary.
+    \item \textbf{SMS Spam Collection}~\citep{almeida2011sms}: 5,574 raw rows deduplicated on message text to 5,160 unique messages (4,128 train / 516 val / 516 test; 642 spam, 4,518 ham; 12,911 WordPiece tokens; class weights $w_{\text{ham}} = 0.57$, $w_{\text{spam}} = 4.03$).
+    \item \textbf{OPUS Tatoeba EN--IT}~\citep{tiedemann2012opus}: 239,245 filtered parallel pairs deduplicated on both English and Italian sides to 222,950 pairs (178,360 train / 22,295 val / 22,295 test). WordPiece vocabulary (28,384 pieces) is trained on 20,000 reservoir-sampled training pairs; validation and test evaluate fixed reservoir samples of 512 masked pairs (1,253 and 1,161 masked tokens, respectively).
+\end{itemize}
+
+\paragraph{Hyperparameters and Protocol.}
+Table~\ref{tab:hyperparams} lists all model architectures, exact active parameter counts, and optimization hyperparameters.
+We run default settings for \texttt{--reverse}, \texttt{--seq2seq}, and \texttt{--spam} on CPU, and the default full-size BERT-base architecture for MLM (12 layers, $d=768$, $d_{\text{ff}}=3{,}072$, 12 heads, $L_{\max}=512$) trained for 2,000 steps on WebGPU.
+
+\begin{table*}[t]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Task} & \textbf{Layers} & $d$ & $d_{\text{ff}}$ & $h$ & $L_{\max}$ & $|\mathcal{V}|$ & \textbf{Params} & \textbf{Steps ($B$)} & $\eta_{\text{peak}}$ & \textbf{Drop.} \\
+\midrule
+Fixed Reversal (\texttt{--reverse}) & 2 enc & 64 & 128 & 4 & 16 & 15 & 70,159 & 5,000 (1) & $3{\times}10^{-3}$ & 0.10 \\
+Seq2Seq Reversal (\texttt{--seq2seq}) & 2+2 & 64 & 128 & 4 & 16 & 15 & 172,623 & 500 (64) & $3{\times}10^{-3}$ & 0.00 \\
+SMS Spam (\texttt{--spam}) & 4 enc & 128 & 512 & 4 & 128 & 12,911 & 2,462,850 & 1,000 (1) & $1{\times}10^{-4}$ & 0.10 \\
+Bilingual MLM (EN--IT) & 12 enc & 768 & 3,072 & 12 & 512 & 28,384 & 107,870,176 & 2,000 (1) & $1{\times}10^{-3}$ & 0.10 \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Model architectures, active parameter counts, and training hyperparameters for the four main experiments.}
+\label{tab:hyperparams}
+\end{table*}
+
+\section{Results and Analysis}
+\label{sec:results}
+
+Table~\ref{tab:main-results} presents held-out test results across all four tasks alongside non-neural baselines on the same deduplicated corpora and the published SMS benchmark of~\citet{almeida2011sms}.
+
+\begin{table*}[t]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+\textbf{Task} & \textbf{Model} & \textbf{Time (s)} & \textbf{Test Loss} & \textbf{Primary Test Metric} & \textbf{Secondary Test Metric} \\
+\midrule
+Fixed Reversal & BERT encoder (ours, 5k steps) & 2.61 & 0.0015 & \textbf{100.0\% EM} & 100.0\% tok.\ acc.\ (val 100.0\% EM) \\
+\midrule
+Seq2Seq Reversal & Encoder--Decoder (ours, $B{=}64$, 500 st.) & 17.92 & 0.0041 & \textbf{100.0\% EM} & 100.0\% TF tok.\ acc.\ (val 99.0\% EM) \\
+\midrule
+\multirow{5}{*}{SMS Spam} & Majority baseline (always \texttt{ham}) & 0.00 & --- & 0.0\% F1 & 0.5000 AUC / 87.6\% acc. \\
+ & BERT from scratch (ours, 1k st., 0.24 ep.) & 47.71 & 0.5471 & 64.2\% F1 & 0.9083 AUC / 90.7\% acc.\ ($\tau^\star{=}0.894$) \\
+ & TF-IDF (1--2g) + LogReg / Multinom.\ NB & 0.65 & --- & 92.8--93.9\% F1 & 0.986--0.993 AUC / 98.2--98.5\% acc. \\
+ & TF-IDF (1--2g) + Linear SVM (5-split) & 0.61 & --- & \textbf{94.2 $\pm$ 1.5\% F1} & \textbf{0.9941 AUC} / \textbf{98.6\% acc.} \\
+ & \citet{almeida2011sms} SVM (5,574 raw)$^\ddagger$ & --- & --- & 83.10\% spam rec. & 97.64\% acc.\ (0.18\% blocked ham) \\
+\midrule
+\multirow{3}{*}{Bilingual MLM} & Uniform baseline ($|\mathcal{V}|{=}28{,}384$) & --- & 10.2536 & 0.004\% top-1 & 0.018\% top-5 \\
+ & BERT-base (ours, 2k st., 1.1\% ep., WGPU) & 6,177.66 & 7.6075 & 11.7\% top-1 & 19.9\% top-5 (val 7.33 loss) \\
+ & Empirical Unigram (full train, Laplace) & --- & \textbf{6.7270} & \textbf{12.0\% top-1} & \textbf{20.7\% top-5} (314,218 test tok.) \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Held-out test results across all four tasks compared against classical baselines on the same deduplicated corpora (5-split 80/10/10 mean $\pm$ std with validation F1 threshold tuning for TF-IDF) and~\citet{almeida2011sms}$^\ddagger$. EM = exact match, TF = teacher-forced.}
+\label{tab:main-results}
+\end{table*}
+
+\subsection{Sequence Reversal: Encoder vs.\ Seq2Seq}
+Both reversal tasks confirm gradient flow through the whole model, allowing for training and subsequent inference.
+The fixed-length BERT encoder hits 100.0\% validation and test exact match (408/408 positions with 99.8--99.9\% confidence), but is limited to fixed length $L$.
+The full encoder--decoder Transformer generalizes across lengths $L \in [1, 8]$, reaching 99.0\% validation and 100.0\% test exact match (102/102 sequences, 651/651 with teacher-forced training) using batched KV-cached greedy decoding.
+
+\subsection{SMS Spam vs.\ Classical Baselines}
+The 4-layer BERT model reaches 90.7\% accuracy, and 64.2\% F1 (62.3\% prec., 66.2\% rec.; $\text{TP}=43, \text{FP}=26, \text{TN}=425, \text{FN}=22$), clearly beating the dataset baseline (+0.408 AUC, +64.2 F1).
+To shift the log odds to a 50/50 prior, $\tau^\star=0.894$.
+Linear SVM reaches 94.2\% F1 and 0.9941 AUC in 0.61\,s (matching the 97.64\% accuracy of~\citet{almeida2011sms}). 
+
+Our BERT model has slightly lower statistics, illustrating that Transformers require pretraining~\citep{devlin2019bert} to beat sparse $n$-grams on small corpora ($\sim$4.1k messages).
+
+\subsection{Bilingual MLM vs.\ Unigram Prior}
+On EN-IT MLM, our 12-layer BERT-base model (2,000 steps) lowers cross entropy over uniform chance, reaching 11.7\% top-1 and 19.9\% top-5 accuracy.
+Comparing against the Laplace smoothed unigram baseline (6.7270 loss, 12.0\% top-1, 20.7\% top-5 over 314,218 test tokens) explains that the model matches top-5 most common predictions (\texttt{.}, \texttt{tom}, \texttt{?}, \texttt{i}, \texttt{di}).
+While the model's performance are not the best, training has been stopped after only 2,000 steps because of time constraints (the full steps require multiple hours of training). A bigger dataset and more training could definitely improve the results.
+
+\section{Use of AI Tools}
+
+AI tools were used during the whole project as research and debugging support. The main part of the architecture and code was designed and written by hand. AI tools were mainly used for research and writing of smaller parts of the code, such as unit tests. Also, the documentation and writing of this report are AI-assisted, where the AI wrote most of it and then all the content was refined after where there were mistakes or stylistic differences.
+
+\section{Conclusion}
+
+We designed, implemented, and validated a complete Transformer stack from scratch.
+Each part of the project has been thoroughly validated using various unit tests, demonstrating correct gradient propagation through the whole model using numerical methods.
+Complete models on real use cases perform better than baseline, confirming training validation. The performance matches values from other experiments in the simpler examples, while being slightly worse in more complex ones, confirming that bigger datasets are needed for efficient training.
+Training and inference speeds do not have a significant speedup when using the GPU, probably because the kernel launch overhead has too much impact over the computational advantages for such small models. To improve performance, custom kernels could be written to deploy the whole computational graph in a single shader, minimizing overhead costs.
+
+\bibliography{custom}
+\bibliographystyle{acl_natbib}
+
+\appendix
+
+\section{Autograd Operations Summary}
+\label{app:autograd-ops}
+
+Table~\ref{tab:autograd-ops} lists the forward kernels and reverse-mode gradient rules in the \texttt{autograd} module (\path{src/autograd/mod.rs}).
+Let $\mathbf{G} = \partial\mathcal{L}/\partial\mathbf{Y}$ denote the upstream gradient at each node.
+
+\begin{table*}[t]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Operation} & \textbf{Forward Computation / Kernel} & \textbf{Backward Rule (with broadcast reduction)} \\
+\midrule
+\texttt{Sum(a, b)} & $\mathbf{A} + \mathbf{B}$ & $\mathbf{G}_A = \mathrm{red}(\mathbf{G})$, $\mathbf{G}_B = \mathrm{red}(\mathbf{G})$ \\
+\texttt{AddConst(a)} & $\mathbf{A} + \mathbf{C}$ (non-trainable mask) & $\mathbf{G}_A = \mathrm{red}(\mathbf{G})$ \\
+\texttt{Mul(a, b)} & $\mathbf{A} \odot \mathbf{B}$ & $\mathbf{G}_A = \mathrm{red}(\mathbf{G}\odot\mathbf{B})$, $\mathbf{G}_B = \mathrm{red}(\mathbf{A}\odot\mathbf{G})$ \\
+\texttt{MulScalar(a, s)} & $s\mathbf{A}$ & $\mathbf{G}_A = s\mathbf{G}$ \\
+\texttt{MatMul(a, b)} & $\mathbf{A}\mathbf{B}$ (last two dims) & $\mathbf{G}_A = \mathrm{red}(\mathbf{G}\mathbf{B}^\top)$, $\mathbf{G}_B = \mathrm{red}(\mathbf{A}^\top\mathbf{G})$ \\
+\texttt{MatMulTransposeB(a, b)} & $\mathbf{A}\mathbf{B}^\top$ & $\mathbf{G}_A = \mathrm{red}(\mathbf{G}\mathbf{B})$, $\mathbf{G}_B = \mathrm{red}(\mathbf{G}^\top\mathbf{A})$ \\
+\texttt{Linear(x, w, b)} & \texttt{matmul\_bias}$(\mathbf{X}, \mathbf{W}, \mathbf{b})$ & $\mathbf{G}_X = \mathbf{G}\mathbf{W}^\top$, $\mathbf{G}_W = \mathbf{X}^\top\mathbf{G}$, $\mathbf{G}_b = \sum_0 \mathbf{G}$ \\
+\texttt{LinearGelu(x, w, b)} & \texttt{matmul\_bias\_activation}$(\text{GELU})$ & \texttt{matmul\_bias\_activation\_bwd}$(\text{GELU})$ \\
+\texttt{SoftMax(a)} & $\softmax(\mathbf{A}, -1)$ & \texttt{softmax\_bwd}$(\mathbf{G}, \mathbf{Y}, -1)$ \\
+\texttt{Gelu(a)} & Tanh-approx.\ $\GELU(\mathbf{A})$ & Element-wise chain rule on tanh-GELU derivative \\
+\texttt{Dropout(a, mask)} & $\mathbf{A} \odot \mathbf{M}$ ($0$ or $1/(1-p)$) & $\mathbf{G}_A = \mathbf{G} \odot \mathbf{M}$ \\
+\texttt{EmbeddingLookup(t, idx)} & \texttt{embedding\_lookup}$(\mathbf{T}, \mathbf{idx})$ & On-device \texttt{scatter\_reduce}$(\text{Sum})$ into $\mathbf{G}_T$ \\
+\texttt{LayerNorm(x, g, b)} & \texttt{layer\_norm}$(\mathbf{X}, \mathbf{g}, \mathbf{b}, \varepsilon)$ & \texttt{fused\_add\_layer\_norm\_bwd} \\
+\texttt{FusedAddLayerNorm} & $\mathbf{P}=\mathbf{X}+\mathbf{R}$, $\LayerNorm(\mathbf{P})$ & \texttt{fused\_add\_layer\_norm\_bwd}$(\mathbf{G},\mathbf{P}) \to \mathbf{G}_X, \mathbf{G}_R$ \\
+\texttt{Transpose / Reshape} & Contiguous dim swap / reshape & Inverse dim swap / reshape to input shape \\
+\texttt{Narrow / Concat} & Slice / \texttt{Tensor::cat} along \texttt{dim} & Zero-pad concat / per-input \texttt{narrow} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Summary of forward kernels and reverse-mode derivatives in \texttt{src/autograd/mod.rs}.}
+\label{tab:autograd-ops}
+\end{table*}
+
+\end{document}

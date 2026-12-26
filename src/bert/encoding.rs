@@ -243,6 +243,7 @@ impl BertVocab {
             }
             tokens.push(symbol);
         }
+        let mut token_set: HashSet<String> = tokens.iter().cloned().collect();
 
         let mut words: Vec<(Vec<String>, usize)> = word_counts
             .iter()
@@ -251,14 +252,14 @@ impl BertVocab {
         words.sort_by(|(left, _), (right, _)| left.cmp(right));
 
         let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
-        let mut pair_words: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        let mut pair_words: HashMap<(String, String), HashSet<usize>> = HashMap::new();
         let mut heap: BinaryHeap<(usize, (String, String))> = BinaryHeap::new();
 
         for (word_index, (symbols, count)) in words.iter().enumerate() {
             for window in symbols.windows(2) {
                 let pair = (window[0].clone(), window[1].clone());
                 *pair_counts.entry(pair.clone()).or_default() += count;
-                pair_words.entry(pair).or_default().push(word_index);
+                pair_words.entry(pair).or_default().insert(word_index);
             }
         }
         for (pair, count) in &pair_counts {
@@ -278,26 +279,31 @@ impl BertVocab {
             }
 
             let merged = merged_wordpiece_token(&pair);
-            if tokens.contains(&merged) {
+            if token_set.contains(&merged) {
                 merged_pairs.insert(pair.clone());
                 pair_counts.remove(&pair);
                 pair_words.remove(&pair);
                 continue;
             }
             tokens.push(merged.clone());
+            token_set.insert(merged.clone());
             merged_pairs.insert(pair.clone());
 
-            let affected = pair_words.remove(&pair).unwrap_or_default();
+            let mut affected: Vec<usize> = pair_words
+                .remove(&pair)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default();
+            affected.sort_unstable();
             for word_index in affected {
                 let weight = words[word_index].1;
-                let old_symbols = words[word_index].0.clone();
+                let mut old_pair_counts: HashMap<(String, String), usize> = HashMap::new();
+                for window in words[word_index].0.windows(2) {
+                    *old_pair_counts
+                        .entry((window[0].clone(), window[1].clone()))
+                        .or_default() += 1;
+                }
 
-                for window in old_symbols.windows(2) {
-                    let neighbor = (window[0].clone(), window[1].clone());
-                    let occurrences = old_symbols
-                        .windows(2)
-                        .filter(|pair| pair[0] == neighbor.0 && pair[1] == neighbor.1)
-                        .count();
+                for (neighbor, occurrences) in old_pair_counts {
                     let decrement = weight * occurrences;
                     let updated = pair_counts.get_mut(&neighbor).map(|current| {
                         *current = current.saturating_sub(decrement);
@@ -305,26 +311,32 @@ impl BertVocab {
                     });
                     if let Some(updated) = updated {
                         if let Some(indices) = pair_words.get_mut(&neighbor) {
-                            indices.retain(|&index| index != word_index);
+                            indices.remove(&word_index);
                         }
-                        heap.push((updated, neighbor.clone()));
                         if updated == 0 {
                             pair_counts.remove(&neighbor);
                             pair_words.remove(&neighbor);
+                        } else {
+                            heap.push((updated, neighbor));
                         }
                     }
                 }
 
                 merge_wordpiece_pair(&mut words[word_index].0, &pair, &merged);
+                let mut new_pair_counts: HashMap<(String, String), usize> = HashMap::new();
                 for window in words[word_index].0.windows(2) {
-                    let neighbor = (window[0].clone(), window[1].clone());
+                    *new_pair_counts
+                        .entry((window[0].clone(), window[1].clone()))
+                        .or_default() += 1;
+                }
+                for (neighbor, occurrences) in new_pair_counts {
                     let count = pair_counts.entry(neighbor.clone()).or_default();
-                    *count += weight;
+                    *count += weight * occurrences;
                     let updated = *count;
                     pair_words
                         .entry(neighbor.clone())
                         .or_default()
-                        .push(word_index);
+                        .insert(word_index);
                     heap.push((updated, neighbor));
                 }
             }
@@ -602,31 +614,41 @@ impl BertVocab {
         }
     }
 
-    /// Encodes one word with greedy longest-match WordPiece lookup.
+    /// Encodes one word with greedy longest-match WordPiece lookup, reusing a
+    /// single scratch buffer to avoid per-span heap allocations.
     fn encode_wordpiece_word(&self, word: &str) -> Vec<usize> {
-        let pieces = wordpiece_symbols(word);
-        let mut ids = Vec::with_capacity(pieces.len());
-        let mut position = 0;
+        let boundaries: Vec<usize> = word
+            .char_indices()
+            .map(|(byte_index, _)| byte_index)
+            .chain(std::iter::once(word.len()))
+            .collect();
+        let char_len = boundaries.len().saturating_sub(1);
+        let mut ids = Vec::with_capacity(char_len);
+        let mut candidate = String::with_capacity(word.len() + 2);
+        let mut start = 0;
 
-        while position < pieces.len() {
-            let mut best_end = None;
-            for end in (position + 1..=pieces.len()).rev() {
-                let token = wordpiece_token_from_symbols(&pieces[position..end]);
-                if self.index.contains_key(&token) {
-                    best_end = Some(end);
+        while start < char_len {
+            let mut matched = None;
+            for end in (start + 1..=char_len).rev() {
+                candidate.clear();
+                if start > 0 {
+                    candidate.push_str("##");
+                }
+                candidate.push_str(&word[boundaries[start]..boundaries[end]]);
+                if let Some(&id) = self.index.get(&candidate) {
+                    matched = Some((end, id));
                     break;
                 }
             }
 
-            match best_end {
-                Some(end) => {
-                    let token = wordpiece_token_from_symbols(&pieces[position..end]);
-                    ids.push(self.id(&token));
-                    position = end;
+            match matched {
+                Some((end, id)) => {
+                    ids.push(id);
+                    start = end;
                 }
                 None => {
                     ids.push(BERT_UNK_TOKEN);
-                    position += 1;
+                    start += 1;
                 }
             }
         }
@@ -688,15 +710,6 @@ fn wordpiece_symbols(word: &str) -> Vec<String> {
     symbols
 }
 
-/// Reconstructs a WordPiece vocabulary token from adjacent symbols.
-fn wordpiece_token_from_symbols(symbols: &[String]) -> String {
-    let mut token = symbols.first().cloned().unwrap_or_default();
-    for symbol in symbols.iter().skip(1) {
-        token.push_str(symbol.strip_prefix("##").unwrap_or(symbol));
-    }
-    token
-}
-
 /// Builds the vocabulary token produced by merging a pair of WordPiece symbols.
 fn merged_wordpiece_token(pair: &(String, String)) -> String {
     let suffix = pair.1.strip_prefix("##").unwrap_or(&pair.1);
@@ -754,4 +767,43 @@ fn merge_bpe_pair(symbols: &mut Vec<String>, pair: &(String, String)) {
         }
     }
     *symbols = merged_symbols;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wordpiece_repeated_pairs_keep_accurate_merge_counts() {
+        // "banana" contains ("##a", "##n") twice; merging ("##a", "##n") should
+        // still preserve exact counts for remaining pairs like ("b", "##an")
+        // and ("##an", "##an") without over-decrementing.
+        let vocab = BertVocab::build_from_texts_with_strategy(
+            ["banana banana banana ban"],
+            64,
+            1,
+            EncodingStrategy::WordPiece,
+        );
+        let encoded = vocab.encode_tokens(&tokenize("banana"));
+        assert_eq!(vocab.decode(&encoded), "banana");
+        assert!(
+            encoded.len() < "banana".len(),
+            "expected WordPiece merges to compress repeated pairs, got {encoded:?}"
+        );
+        // Full word "banana" should be learned since vocab budget easily fits it.
+        assert_eq!(encoded.len(), 1);
+        assert_eq!(vocab.token(encoded[0]), Some("banana"));
+    }
+
+    #[test]
+    fn test_wordpiece_encode_unicode_and_subwords() {
+        let vocab = BertVocab::build_from_texts_with_strategy(
+            ["città città libro"],
+            64,
+            1,
+            EncodingStrategy::WordPiece,
+        );
+        let encoded = vocab.encode_tokens(&tokenize("città libro"));
+        assert_eq!(vocab.decode(&encoded), "città libro");
+    }
 }

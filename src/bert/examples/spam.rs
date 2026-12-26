@@ -31,7 +31,7 @@ use crate::training::{AdamW, AdamWConfig, LRSchedule};
 use crate::transformer::{linear, normal_init};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
-use numr::ops::{CompareOps, ScalarOps, TensorOps};
+use numr::ops::{CompareOps, GemmEpilogueOps, ScalarOps, TensorOps};
 use numr::prelude::*;
 use numr::runtime::Runtime;
 use rand::RngExt;
@@ -202,7 +202,7 @@ impl SpamHead {
     pub fn new<R>(graph: &mut Graph<R>, device: &R::Device, d_model: usize) -> Result<Self>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         // BERT fine-tuning initializes a new task head from N(0, 0.02). The
         // encoder's final LayerNorm gives `[CLS]` a norm of roughly
@@ -223,35 +223,26 @@ impl SpamHead {
         Ok(Self { weight, bias })
     }
 
-    /// Selects the `[CLS]` row, then applies the linear classifier.
-    ///
-    /// The selection matrix is a fresh leaf node for each forward pass, so the
-    /// matmul remains differentiable with respect to the encoder hidden states
-    /// while the selection itself is a constant.
+    /// Selects the `[CLS]` row via slicing, then applies the linear classifier.
     ///
     /// # Errors
     ///
     /// Returns an error if the hidden state is not two-dimensional or a tensor
     /// operation fails.
-    pub fn forward<R>(
-        &self,
-        graph: &mut Graph<R>,
-        device: &R::Device,
-        hidden: NodeId,
-    ) -> Result<NodeId>
+    pub fn forward<R>(&self, graph: &mut Graph<R>, hidden: NodeId) -> Result<NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let shape = graph.nodes[hidden].data.shape();
-        if shape.len() != 2 {
-            return invalid("hidden", format!("expected a 2-D tensor, got {shape:?}"));
+        if shape.len() != 2 || shape[0] == 0 {
+            return invalid(
+                "hidden",
+                format!("expected a non-empty 2-D tensor, got {shape:?}"),
+            );
         }
 
-        let mut selection = vec![0.0_f32; shape[0]];
-        selection[0] = 1.0;
-        let selection = graph.variable(Tensor::from_slice(&selection, &[1, shape[0]], device)?)?;
-        let cls = graph.matmul(selection, hidden)?;
+        let cls = graph.narrow(hidden, 0, 0, 1)?;
         linear(graph, cls, self.weight, self.bias)
     }
 
@@ -399,7 +390,6 @@ pub struct SpamEvaluationSet<'a> {
 }
 
 /// Returns inverse-frequency class weights normalized to average one.
-#[allow(dead_code)]
 fn inverse_frequency_weights(records: &[SpamRecord]) -> [f32; SPAM_CLASSES] {
     let ham_count = records
         .iter()
@@ -447,7 +437,7 @@ pub fn train_spam<R>(
 ) -> Result<SpamHistory>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if data.train_records.is_empty() {
         return invalid("train_records", "must not be empty");
@@ -497,6 +487,9 @@ where
     )?;
     history.evaluations.push(initial);
 
+    let mut encoded_cache: Vec<Option<(Vec<usize>, Vec<usize>)>> =
+        (0..data.train_records.len()).map(|_| None).collect();
+
     let mut step_losses: Vec<Tensor<R>> = Vec::with_capacity(config.steps);
     let peak_learning_rate = config.optimizer.learning_rate;
     let started = Instant::now();
@@ -509,13 +502,20 @@ where
         optimizer.set_learning_rate(learning_rate)?;
         history.learning_rates.push(learning_rate);
 
-        let record = &data.train_records[rng.random_range(0..data.train_records.len())];
-        let (token_ids, token_type_ids) = encode_record(record, data.vocab, data.max_len)?;
+        let index = rng.random_range(0..data.train_records.len());
+        let record = &data.train_records[index];
+        let (token_ids, token_type_ids) = match &encoded_cache[index] {
+            Some(cached) => cached,
+            None => {
+                let encoded = encode_record(record, data.vocab, data.max_len)?;
+                encoded_cache[index].insert(encoded)
+            }
+        };
 
         optimizer.zero_grad(graph)?;
         let hidden =
-            model.encode_with_dropout(graph, device, &token_ids, &token_type_ids, true, rng)?;
-        let logits = head.forward(graph, device, hidden)?;
+            model.encode_with_dropout(graph, device, token_ids, token_type_ids, true, rng)?;
+        let logits = head.forward(graph, hidden)?;
         let (loss, _, gradient) =
             spam_loss_and_gradient(graph, logits, record.label, device, class_weights)?;
         graph.backward_with_grad(logits, gradient)?;
@@ -746,7 +746,7 @@ pub fn evaluate_spam<R>(
 ) -> Result<SpamEvaluation>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     evaluate_spam_impl(graph, device, model, head, data, step, class_weights, None)
 }
@@ -768,7 +768,7 @@ fn evaluate_spam_at_threshold<R>(
 ) -> Result<SpamEvaluation>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     evaluate_spam_impl(
         graph,
@@ -795,7 +795,7 @@ fn evaluate_spam_impl<R>(
 ) -> Result<SpamEvaluation>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if data.records.is_empty() {
         return invalid("records", "must not be empty");
@@ -805,28 +805,32 @@ where
     parameters.extend(head.parameters());
     let base_len = parameter_prefix_len(&parameters);
 
-    let mut probabilities = Vec::with_capacity(data.records.len());
+    let mut prob_tensors: Vec<Tensor<R>> = Vec::with_capacity(data.records.len());
+    let mut labels = Vec::with_capacity(data.records.len());
     let mut total_loss: Option<Tensor<R>> = None;
     let mut total_weighted_loss: Option<Tensor<R>> = None;
 
     for record in data.records {
         let (token_ids, token_type_ids) = encode_record(record, data.vocab, data.max_len)?;
-        let hidden = model.encode(graph, device, &token_ids, &token_type_ids)?;
-        let logits = head.forward(graph, device, hidden)?;
+        let logits = graph.no_grad(|g| {
+            let hidden = model.encode(g, device, &token_ids, &token_type_ids)?;
+            head.forward(g, hidden)
+        })?;
         let (loss, weighted_loss, _) =
             spam_loss_and_gradient(graph, logits, record.label, device, class_weights)?;
 
-        let class_probabilities = graph.nodes[logits].data.softmax(-1)?.to_vec::<f32>();
-        if class_probabilities.len() != SPAM_CLASSES {
+        let class_probabilities = graph.nodes[logits].data.softmax(-1)?;
+        if class_probabilities.shape() != [1, SPAM_CLASSES] {
             return invalid(
                 "logits",
                 format!(
-                    "expected {SPAM_CLASSES} probabilities, got {}",
-                    class_probabilities.len()
+                    "expected shape [1, {SPAM_CLASSES}], got {:?}",
+                    class_probabilities.shape()
                 ),
             );
         }
-        probabilities.push((class_probabilities[SPAM], record.label));
+        prob_tensors.push(class_probabilities);
+        labels.push(record.label);
 
         total_loss = Some(match total_loss {
             Some(total) => total.add(&loss)?,
@@ -839,6 +843,14 @@ where
 
         graph.truncate(base_len);
     }
+
+    let prob_refs: Vec<&Tensor<R>> = prob_tensors.iter().collect();
+    let all_probs = Tensor::cat(&prob_refs, 0)?.to_vec::<f32>();
+    let probabilities: Vec<(f32, usize)> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(row, label)| (all_probs[row * SPAM_CLASSES + SPAM], label))
+        .collect();
 
     let metrics = match fixed_threshold {
         Some(threshold) => metrics_at_threshold(&probabilities, threshold),
@@ -906,15 +918,17 @@ pub fn predict_spam<R>(
 ) -> Result<SpamPrediction>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     let mut parameters = model.parameters();
     parameters.extend(head.parameters());
     let base_len = parameter_prefix_len(&parameters);
 
     let (token_ids, token_type_ids) = encode_record(record, config.vocab, config.max_len)?;
-    let hidden = model.encode(graph, device, &token_ids, &token_type_ids)?;
-    let logits = head.forward(graph, device, hidden)?;
+    let logits = graph.no_grad(|g| {
+        let hidden = model.encode(g, device, &token_ids, &token_type_ids)?;
+        head.forward(g, hidden)
+    })?;
     let probabilities = graph.nodes[logits].data.softmax(-1)?.to_vec::<f32>();
     if probabilities.len() != SPAM_CLASSES {
         return invalid(
@@ -950,7 +964,7 @@ fn spam_loss_and_gradient<R>(
 ) -> Result<(Tensor<R>, Tensor<R>, Tensor<R>)>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     let logits_data = &graph.nodes[logits].data;
     if logits_data.shape() != [1, SPAM_CLASSES] {
@@ -1007,7 +1021,7 @@ fn invalid<T>(argument: &'static str, reason: impl Into<String>) -> Result<T> {
 pub fn run_spam<R>(device: &R::Device) -> std::result::Result<(), Box<dyn StdError>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     let arguments = ExampleArgs::parse(ExampleKind::Spam)?;
     let data_path = arguments
@@ -1437,6 +1451,45 @@ mod tests {
         )?;
         assert!(prediction.spam_probability.is_finite());
         assert!(prediction.predicted < SPAM_CLASSES);
+        Ok(())
+    }
+
+    #[test]
+    fn test_gradcheck_weighted_spam_loss() -> Result<()> {
+        use crate::autograd::gradcheck::assert_close_slice;
+
+        let device = CpuDevice::new();
+        let class_weights = [0.6_f32, 3.8_f32];
+        for label in [HAM, SPAM] {
+            let mut logits_vals = vec![0.4_f32, -0.7];
+            let mut g = Graph::<CpuRuntime>::new();
+            let node = g.variable(Tensor::from_slice(&logits_vals, &[1, SPAM_CLASSES], &device)?)?;
+            let (_, _, grad) = spam_loss_and_gradient(&g, node, label, &device, class_weights)?;
+            let analytic = grad.to_vec::<f32>();
+
+            let eps = 2e-3_f32;
+            let mut numeric = Vec::with_capacity(SPAM_CLASSES);
+            for idx in 0..SPAM_CLASSES {
+                let orig = logits_vals[idx];
+                logits_vals[idx] = orig + eps;
+                g.nodes[node].data =
+                    Tensor::from_slice(&logits_vals, &[1, SPAM_CLASSES], &device)?;
+                let loss_plus = spam_loss_and_gradient(&g, node, label, &device, class_weights)?
+                    .1
+                    .to_vec::<f32>()[0];
+
+                logits_vals[idx] = orig - eps;
+                g.nodes[node].data =
+                    Tensor::from_slice(&logits_vals, &[1, SPAM_CLASSES], &device)?;
+                let loss_minus = spam_loss_and_gradient(&g, node, label, &device, class_weights)?
+                    .1
+                    .to_vec::<f32>()[0];
+
+                logits_vals[idx] = orig;
+                numeric.push((loss_plus - loss_minus) / (2.0 * eps));
+            }
+            assert_close_slice(&analytic, &numeric, 2e-3, 2e-2, "spam_weighted_ce");
+        }
         Ok(())
     }
 }

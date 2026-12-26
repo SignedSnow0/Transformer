@@ -25,7 +25,9 @@
 use crate::autograd::{Graph, NodeId};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
+use numr::ops::GemmEpilogueOps;
 use numr::prelude::*;
+use numr::tensor::TensorId;
 use std::collections::HashSet;
 
 /// Maximum elements passed to one scalar or element-wise kernel.
@@ -142,7 +144,8 @@ pub struct AdamW<R: Runtime> {
 struct AdamWState<R: Runtime> {
     shapes: Vec<Vec<usize>>,
     lengths: Vec<usize>,
-    parameters: Tensor<R>,
+    flat_parameters: Tensor<R>,
+    last_param_ids: Vec<TensorId>,
     first_moment: Tensor<R>,
     second_moment: Tensor<R>,
 }
@@ -150,7 +153,7 @@ struct AdamWState<R: Runtime> {
 impl<R> AdamW<R>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     /// Creates an optimizer for `parameters`.
     ///
@@ -191,23 +194,20 @@ where
         Ok(())
     }
 
-    /// Sets every parameter's accumulated gradient to zero.
+    /// Clears every parameter's accumulated gradient without allocating zero tensors.
     ///
     /// # Errors
     ///
-    /// Returns an error if a zero-filled gradient tensor cannot be allocated.
+    /// Never fails directly; returns `Result` for API compatibility.
     pub fn zero_grad(&self, graph: &mut Graph<R>) -> Result<()> {
         for &parameter in &self.parameters {
-            let shape = graph.nodes[parameter].data.shape().to_vec();
-            let dtype = graph.nodes[parameter].data.dtype();
-            let device = graph.nodes[parameter].data.device().clone();
-
-            graph.nodes[parameter].grad = Tensor::zeros(&shape, dtype, &device)?;
+            graph.nodes[parameter].grad = None;
         }
         Ok(())
     }
 
-    /// Applies one AdamW update using the gradients currently in the graph.
+    /// Applies one AdamW update using the live parameter values and gradients
+    /// currently in the graph.
     ///
     /// # Errors
     ///
@@ -222,68 +222,106 @@ where
         let config = self.config;
         let parameters = &self.parameters;
 
-        // Flatten the per-parameter gradients into one vector with a single
-        // device-side concatenation.
+        let state = self.state.as_mut().expect("optimizer state initialized");
+
+        // Reuse the cached flat parameter vector unless a parameter was
+        // externally replaced (e.g., via Checkpoint::restore), avoiding
+        // per-step concatenation of every parameter tensor.
+        let params_unchanged = parameters
+            .iter()
+            .zip(&state.last_param_ids)
+            .all(|(&parameter, &expected_id)| graph.nodes[parameter].data.id() == expected_id);
+        let flat_parameters = if params_unchanged {
+            state.flat_parameters.clone()
+        } else {
+            let current_params: Vec<Tensor<R>> = parameters
+                .iter()
+                .map(|&parameter| {
+                    let data = &graph.nodes[parameter].data;
+                    let flat = if data.is_contiguous() {
+                        data.reshape(&[data.numel()])?
+                    } else {
+                        data.contiguous()?.reshape(&[data.numel()])?
+                    };
+                    Ok(flat)
+                })
+                .collect::<Result<_>>()?;
+            let param_refs: Vec<&Tensor<R>> = current_params.iter().collect();
+            Tensor::cat(&param_refs, 0)?
+        };
+
         let gradients: Vec<Tensor<R>> = parameters
             .iter()
             .map(|&parameter| {
-                let gradient = &graph.nodes[parameter].grad;
-                gradient.contiguous()?.reshape(&[gradient.numel()])
+                let node = &graph.nodes[parameter];
+                match &node.grad {
+                    Some(gradient) => {
+                        if gradient.is_contiguous() {
+                            gradient.reshape(&[gradient.numel()])
+                        } else {
+                            gradient.contiguous()?.reshape(&[gradient.numel()])
+                        }
+                    }
+                    None => Tensor::zeros(
+                        &[node.data.numel()],
+                        node.data.dtype(),
+                        node.data.device(),
+                    ),
+                }
             })
             .collect::<Result<_>>()?;
         let gradient_refs: Vec<&Tensor<R>> = gradients.iter().collect();
         let flat_gradient = Tensor::cat(&gradient_refs, 0)?;
 
-        let state = self.state.as_mut().expect("optimizer state initialized");
         let element_count = flat_gradient.numel();
         let chunk_size = MAX_ELEMENTS_PER_KERNEL.max(1);
-        let chunk_count = element_count.div_ceil(chunk_size);
-        let mut updated_chunks = Vec::with_capacity(chunk_count);
-        let mut first_chunks = Vec::with_capacity(chunk_count);
-        let mut second_chunks = Vec::with_capacity(chunk_count);
+        let (first_moment, second_moment, updated) = if element_count <= chunk_size {
+            adamw_update_chunk(
+                &flat_parameters,
+                &flat_gradient,
+                &state.first_moment,
+                &state.second_moment,
+                config,
+                bias_correction1,
+                bias_correction2,
+            )?
+        } else {
+            let chunk_count = element_count.div_ceil(chunk_size);
+            let mut updated_chunks = Vec::with_capacity(chunk_count);
+            let mut first_chunks = Vec::with_capacity(chunk_count);
+            let mut second_chunks = Vec::with_capacity(chunk_count);
 
-        for start in (0..element_count).step_by(chunk_size) {
-            let end = usize::min(start + chunk_size, element_count);
-            let length = end - start;
-            let gradient = flat_gradient.narrow(0, start, length)?.contiguous()?;
-            let parameters = state.parameters.narrow(0, start, length)?.contiguous()?;
-            let first = state.first_moment.narrow(0, start, length)?.contiguous()?;
-            let second = state.second_moment.narrow(0, start, length)?.contiguous()?;
+            for start in (0..element_count).step_by(chunk_size) {
+                let end = usize::min(start + chunk_size, element_count);
+                let length = end - start;
+                let gradient = flat_gradient.narrow(0, start, length)?.contiguous()?;
+                let params_chunk = flat_parameters.narrow(0, start, length)?.contiguous()?;
+                let first = state.first_moment.narrow(0, start, length)?.contiguous()?;
+                let second = state.second_moment.narrow(0, start, length)?.contiguous()?;
 
-            let next_first = first
-                .mul_scalar(config.beta1 as f64)?
-                .add(&gradient.mul_scalar((1.0 - config.beta1) as f64)?)?;
-            let next_second = second.mul_scalar(config.beta2 as f64)?.add(
-                &gradient
-                    .mul(&gradient)?
-                    .mul_scalar((1.0 - config.beta2) as f64)?,
-            )?;
+                let (next_first, next_second, next_params) = adamw_update_chunk(
+                    &params_chunk,
+                    &gradient,
+                    &first,
+                    &second,
+                    config,
+                    bias_correction1,
+                    bias_correction2,
+                )?;
+                first_chunks.push(next_first);
+                second_chunks.push(next_second);
+                updated_chunks.push(next_params);
+            }
 
-            let denominator = next_second
-                .mul_scalar(1.0_f64 / bias_correction2 as f64)?
-                .sqrt()?
-                .add_scalar(config.eps as f64)?;
-            let adaptive = next_first
-                .mul_scalar(1.0_f64 / bias_correction1 as f64)?
-                .div(&denominator)?;
+            (
+                Tensor::cat(&first_chunks.iter().collect::<Vec<_>>(), 0)?,
+                Tensor::cat(&second_chunks.iter().collect::<Vec<_>>(), 0)?,
+                Tensor::cat(&updated_chunks.iter().collect::<Vec<_>>(), 0)?,
+            )
+        };
 
-            let decay = config.learning_rate * config.weight_decay;
-            let updated = parameters
-                .mul_scalar((1.0 - decay) as f64)?
-                .sub(&adaptive.mul_scalar(config.learning_rate as f64)?)?;
-
-            first_chunks.push(next_first);
-            second_chunks.push(next_second);
-            updated_chunks.push(updated);
-        }
-
-        let first_moment = Tensor::cat(&first_chunks.iter().collect::<Vec<_>>(), 0)?;
-        let second_moment = Tensor::cat(&second_chunks.iter().collect::<Vec<_>>(), 0)?;
-        let updated = Tensor::cat(&updated_chunks.iter().collect::<Vec<_>>(), 0)?;
-
-        // Give every graph parameter a contiguous view of its slice. The
-        // `contiguous` call materializes the slice, so later operations do not
-        // depend on the optimizer's flat buffer.
+        // Give every graph parameter a contiguous slice and record its TensorId
+        // so the next step can reuse `state.flat_parameters` safely.
         let mut offset = 0;
         for (index, &parameter) in parameters.iter().enumerate() {
             let length = state.lengths[index];
@@ -291,11 +329,12 @@ where
                 .narrow(0, offset, length)?
                 .reshape(&state.shapes[index])?
                 .contiguous()?;
+            state.last_param_ids[index] = data.id();
             graph.nodes[parameter].data = data;
             offset += length;
         }
 
-        state.parameters = updated;
+        state.flat_parameters = updated;
         state.first_moment = first_moment;
         state.second_moment = second_moment;
 
@@ -309,6 +348,7 @@ where
 
         let mut shapes = Vec::with_capacity(self.parameters.len());
         let mut lengths = Vec::with_capacity(self.parameters.len());
+        let mut last_param_ids = Vec::with_capacity(self.parameters.len());
         let mut flattened = Vec::with_capacity(self.parameters.len());
 
         for &parameter in &self.parameters {
@@ -321,26 +361,71 @@ where
             }
             shapes.push(data.shape().to_vec());
             lengths.push(data.numel());
-            flattened.push(data.contiguous()?.reshape(&[data.numel()])?);
+            last_param_ids.push(data.id());
+            let flat = if data.is_contiguous() {
+                data.reshape(&[data.numel()])?
+            } else {
+                data.contiguous()?.reshape(&[data.numel()])?
+            };
+            flattened.push(flat);
         }
 
         let references: Vec<&Tensor<R>> = flattened.iter().collect();
-        let parameters = Tensor::cat(&references, 0)?;
+        let flat_parameters = Tensor::cat(&references, 0)?;
         let total: usize = lengths.iter().sum();
-        let device = parameters.device().clone();
+        let device = flat_parameters.device().clone();
         let first_moment = Tensor::zeros(&[total], DType::F32, &device)?;
         let second_moment = Tensor::zeros(&[total], DType::F32, &device)?;
 
         self.state = Some(AdamWState {
             shapes,
             lengths,
-            parameters,
+            flat_parameters,
+            last_param_ids,
             first_moment,
             second_moment,
         });
 
         Ok(())
     }
+}
+
+fn adamw_update_chunk<R>(
+    parameters: &Tensor<R>,
+    gradient: &Tensor<R>,
+    first: &Tensor<R>,
+    second: &Tensor<R>,
+    config: AdamWConfig,
+    bias_correction1: f32,
+    bias_correction2: f32,
+) -> Result<(Tensor<R>, Tensor<R>, Tensor<R>)>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+{
+    let next_first = first
+        .mul_scalar(config.beta1 as f64)?
+        .add(&gradient.mul_scalar((1.0 - config.beta1) as f64)?)?;
+    let next_second = second.mul_scalar(config.beta2 as f64)?.add(
+        &gradient
+            .mul(gradient)?
+            .mul_scalar((1.0 - config.beta2) as f64)?,
+    )?;
+
+    let denominator = next_second
+        .mul_scalar(1.0_f64 / bias_correction2 as f64)?
+        .sqrt()?
+        .add_scalar(config.eps as f64)?;
+    let adaptive = next_first
+        .mul_scalar(1.0_f64 / bias_correction1 as f64)?
+        .div(&denominator)?;
+
+    let decay = config.learning_rate * config.weight_decay;
+    let updated = parameters
+        .mul_scalar((1.0 - decay) as f64)?
+        .sub(&adaptive.mul_scalar(config.learning_rate as f64)?)?;
+
+    Ok((next_first, next_second, updated))
 }
 
 fn invalid<T>(argument: &'static str, reason: impl Into<String>) -> Result<T> {
@@ -367,7 +452,7 @@ mod tests {
         let device = CpuDevice::new();
         let mut graph = Graph::<CpuRuntime>::new();
         let parameter = graph.variable(Tensor::from_slice(&[1.0_f32], &[1], &device)?)?;
-        graph.nodes[parameter].grad = Tensor::from_slice(&[2.0_f32], &[1], &device)?;
+        graph.nodes[parameter].grad = Some(Tensor::from_slice(&[2.0_f32], &[1], &device)?);
 
         let mut optimizer = AdamW::<CpuRuntime>::new(
             AdamWConfig {
@@ -406,7 +491,7 @@ mod tests {
         )?;
 
         for _ in 0..2 {
-            graph.nodes[parameter].grad = Tensor::from_slice(&[2.0_f32], &[1], &device)?;
+            graph.nodes[parameter].grad = Some(Tensor::from_slice(&[2.0_f32], &[1], &device)?);
             optimizer.step(&mut graph)?;
         }
 
@@ -452,8 +537,12 @@ mod tests {
             &device,
         )?)?;
 
-        graph.nodes[vector].grad = Tensor::from_slice(&[1.0_f32, -1.0], &[2], &device)?;
-        graph.nodes[matrix].grad = Tensor::from_slice(&[1.0_f32, 1.0, 1.0, 1.0], &[2, 2], &device)?;
+        graph.nodes[vector].grad = Some(Tensor::from_slice(&[1.0_f32, -1.0], &[2], &device)?);
+        graph.nodes[matrix].grad = Some(Tensor::from_slice(
+            &[1.0_f32, 1.0, 1.0, 1.0],
+            &[2, 2],
+            &device,
+        )?);
 
         let mut optimizer = AdamW::<CpuRuntime>::new(
             AdamWConfig {
@@ -483,12 +572,12 @@ mod tests {
         let device = CpuDevice::new();
         let mut graph = Graph::<CpuRuntime>::new();
         let parameter = graph.variable(Tensor::from_slice(&[1.0_f32, 2.0], &[1, 2], &device)?)?;
-        graph.nodes[parameter].grad = Tensor::from_slice(&[3.0_f32, 4.0], &[1, 2], &device)?;
+        graph.nodes[parameter].grad = Some(Tensor::from_slice(&[3.0_f32, 4.0], &[1, 2], &device)?);
 
         let optimizer = AdamW::<CpuRuntime>::new(AdamWConfig::default(), &[parameter])?;
         optimizer.zero_grad(&mut graph)?;
 
-        assert_eq!(graph.nodes[parameter].grad.to_vec::<f32>(), vec![0.0, 0.0]);
+        assert!(graph.nodes[parameter].grad.is_none());
 
         Ok(())
     }
@@ -528,7 +617,7 @@ mod tests {
         let device = CpuDevice::new();
         let mut graph = Graph::<CpuRuntime>::new();
         let parameter = graph.variable(Tensor::from_slice(&[1.0_f32], &[1], &device)?)?;
-        graph.nodes[parameter].grad = Tensor::from_slice(&[10.0_f32], &[1], &device)?;
+        graph.nodes[parameter].grad = Some(Tensor::from_slice(&[10.0_f32], &[1], &device)?);
 
         let mut optimizer = AdamW::<CpuRuntime>::new(
             AdamWConfig {
@@ -543,6 +632,32 @@ mod tests {
 
         assert_close(graph.nodes[parameter].data.to_vec::<f32>()[0], 0.98);
         assert!(optimizer.set_learning_rate(f32::NAN).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_step_respects_externally_updated_parameters() -> Result<()> {
+        let device = CpuDevice::new();
+        let mut graph = Graph::<CpuRuntime>::new();
+        let parameter = graph.variable(Tensor::from_slice(&[1.0_f32], &[1], &device)?)?;
+        let mut optimizer = AdamW::<CpuRuntime>::new(
+            AdamWConfig {
+                learning_rate: 0.1,
+                weight_decay: 0.0,
+                ..AdamWConfig::default()
+            },
+            &[parameter],
+        )?;
+
+        graph.nodes[parameter].grad = Some(Tensor::from_slice(&[2.0_f32], &[1], &device)?);
+        optimizer.step(&mut graph)?;
+        assert_close(graph.nodes[parameter].data.to_vec::<f32>()[0], 0.9);
+
+        // Simulate checkpoint restore or external modification.
+        graph.nodes[parameter].data = Tensor::from_slice(&[5.0_f32], &[1], &device)?;
+        graph.nodes[parameter].grad = Some(Tensor::from_slice(&[2.0_f32], &[1], &device)?);
+        optimizer.step(&mut graph)?;
+        assert_close(graph.nodes[parameter].data.to_vec::<f32>()[0], 4.9);
         Ok(())
     }
 }

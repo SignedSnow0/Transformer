@@ -6,7 +6,7 @@
 //! cargo run --release -- [--cpu] [--spam | --reverse | --seq2seq]
 //!                          [--d-model N] [--d-ff N] [--n-heads N]
 //!                          [--layers N] [--max-len N] [--dropout P]
-//!                          [--lr P] [--seq-len N] [DATA_TSV] [STEPS]
+//!                          [--lr P] [--batch-size N] [--seq-len N] [DATA_TSV] [STEPS]
 //! ```
 //!
 //! By default this runs the masked-language-model example on
@@ -14,12 +14,13 @@
 //! ham/spam classifier on `data/sms-spam-full.tsv` for 1,000 steps. With
 //! `--reverse` it trains the encoder on a synthetic fixed-length digit
 //! reversal task for 5,000 steps. With `--seq2seq` it trains a full
-//! encoder-decoder Transformer on variable-length digit reversal for 10,000
-//! steps. The two reversal demos take only `[STEPS]` as a positional argument
-//! and accept `--seq-len`. The corpus-backed examples default to BERT-base
-//! dimensions: `d_model=768`, `d_ff=3072`, 12 heads, 12 layers, `max_len=512`,
-//! and `dropout=0.1`. The reversal demos default to small models (`d_model=64`,
-//! 2 layers) that train quickly. For every demo, `--max-len` must be at least
+//! encoder-decoder Transformer on variable-length digit reversal for 500
+//! mini-batched steps (`--batch-size 64`). The two reversal demos take only `[STEPS]` as a positional argument
+//! and accept `--seq-len`. The MLM example defaults to BERT-base dimensions:
+//! `d_model=768`, `d_ff=3072`, 12 heads, 12 layers, `max_len=512`, and
+//! `dropout=0.1`. The spam example defaults to a compact 4-layer model
+//! (`d_model=128`, `d_ff=512`, 4 heads, `max_len=128`). The reversal demos
+//! default to small models (`d_model=64`, 2 layers) that train quickly. For every demo, `--max-len` must be at least
 //! four and `--n-heads` must divide `--d-model`. The committed corpora and their
 //! provenance are described in `data/README.md`; no preprocessing step is
 //! required. The implementation of each example lives in `src/bert/examples/`

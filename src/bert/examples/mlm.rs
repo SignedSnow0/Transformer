@@ -31,7 +31,7 @@ use crate::bert::encoding::{
 use crate::training::{AdamW, AdamWConfig, LRSchedule};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
-use numr::ops::{CompareOps, ScalarOps, TensorOps};
+use numr::ops::{CompareOps, GemmEpilogueOps, ScalarOps, TensorOps};
 use numr::prelude::*;
 use numr::runtime::Runtime;
 use rand::RngExt;
@@ -154,8 +154,17 @@ pub struct BertExample {
 /// independently with probability `mask_probability`. At least one maskable
 /// token is always selected. Returns `None` if the pair contains none after
 /// truncation.
-pub fn build_mlm_example(
-    pair: &ParallelPair,
+/// Pre-encoded English and Italian token IDs for one sentence pair.
+struct EncodedPair {
+    english: Vec<usize>,
+    italian: Vec<usize>,
+}
+
+/// Builds a BERT sentence-pair example from already-encoded English and Italian
+/// token slices and applies MLM masking.
+fn build_mlm_example_from_encoded(
+    english_tokens: &[usize],
+    italian_tokens: &[usize],
     vocab: &BertVocab,
     max_len: usize,
     mask_probability: f32,
@@ -165,11 +174,6 @@ pub fn build_mlm_example(
     if max_content == 0 {
         return None;
     }
-
-    let pre_tokens_for_english = tokenize(&pair.english);
-    let english_tokens = vocab.encode_tokens(&pre_tokens_for_english);
-    let pre_tokens_for_italian = tokenize(&pair.italian);
-    let italian_tokens = vocab.encode_tokens(&pre_tokens_for_italian);
 
     let mut english_len = english_tokens.len().min(max_content / 2);
     let mut italian_len = italian_tokens.len().min(max_content - english_len);
@@ -234,6 +238,28 @@ pub fn build_mlm_example(
         token_type_ids,
         masked,
     })
+}
+
+pub fn build_mlm_example(
+    pair: &ParallelPair,
+    vocab: &BertVocab,
+    max_len: usize,
+    mask_probability: f32,
+    rng: &mut impl RngExt,
+) -> Option<BertExample> {
+    if max_len.saturating_sub(3) == 0 {
+        return None;
+    }
+    let english_tokens = vocab.encode_tokens(&tokenize(&pair.english));
+    let italian_tokens = vocab.encode_tokens(&tokenize(&pair.italian));
+    build_mlm_example_from_encoded(
+        &english_tokens,
+        &italian_tokens,
+        vocab,
+        max_len,
+        mask_probability,
+        rng,
+    )
 }
 
 /// Applies BERT's 80/10/10 rule to one token.
@@ -418,7 +444,7 @@ pub fn train_bert<R>(
 ) -> Result<BertTrainingHistory>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if data.train_pairs.is_empty() {
         return invalid("train_pairs", "must not be empty");
@@ -448,6 +474,11 @@ where
         best_checkpoint = Some(Checkpoint::capture(graph, &parameters, 0)?);
     }
 
+    // Lazily cache WordPiece-encoded training pairs so revisited sentences do
+    // not repeat string tokenization and longest-match encoding.
+    let mut encoded_cache: Vec<Option<EncodedPair>> =
+        (0..data.train_pairs.len()).map(|_| None).collect();
+
     // Keep each step's scalar loss on the device and read the whole vector
     // once after training. This keeps the optimization loop free of
     // device-to-host copies.
@@ -466,6 +497,7 @@ where
 
         let example = sample_training_example(
             data.train_pairs,
+            &mut encoded_cache,
             data.vocab,
             model.config.max_len,
             config.mask_probability,
@@ -476,18 +508,22 @@ where
             reason: "could not build an example with a maskable content token".to_string(),
         })?;
 
+        let (positions, targets): (Vec<usize>, Vec<usize>) =
+            example.masked.iter().copied().unzip();
+
         optimizer.zero_grad(graph)?;
 
-        let output = model.forward_with_dropout(
+        let output = model.forward_masked_with_dropout(
             graph,
             device,
             &example.token_ids,
             &example.token_type_ids,
+            &positions,
             true,
             rng,
         )?;
         let (loss, gradient) =
-            masked_loss_and_gradient(graph, output.logits, &example, model.vocab_size(), device)?;
+            masked_loss_and_gradient(graph, output.logits, &targets, model.vocab_size(), device)?;
         graph.backward_with_grad(output.logits, gradient)?;
         optimizer.step(graph)?;
         graph.truncate(base_len);
@@ -528,24 +564,36 @@ where
     history.steps_run = last_step;
     history.stopped_early = stopped_early;
 
-    let final_step = best_checkpoint
-        .as_ref()
-        .filter(|_| config.restore_best)
-        .map_or(last_step, Checkpoint::step);
-    if config.restore_best
+    let restored_step = if config.restore_best
         && let Some(checkpoint) = best_checkpoint.as_ref()
     {
         checkpoint.restore(graph, &parameters)?;
         graph.truncate(base_len);
-    }
+        Some(checkpoint.step())
+    } else {
+        None
+    };
 
-    history.final_evaluation = Some(evaluate_bert(
-        graph,
-        device,
-        model,
-        data.eval_examples,
-        final_step,
-    )?);
+    let final_evaluation = if let Some(step) = restored_step
+        && let Some(best) = history.best_evaluation
+        && best.step == step
+    {
+        best
+    } else if let Some(&last_eval) = history.evaluations.last()
+        && last_eval.step == last_step
+    {
+        last_eval
+    } else {
+        evaluate_bert(
+            graph,
+            device,
+            model,
+            data.eval_examples,
+            restored_step.unwrap_or(last_step),
+        )?
+    };
+    let final_step = final_evaluation.step;
+    history.final_evaluation = Some(final_evaluation);
     history.final_test_evaluation = Some(evaluate_bert(
         graph,
         device,
@@ -562,24 +610,32 @@ where
     Ok(history)
 }
 
-/// Draws a fresh training pair and mask.
-///
-/// Sampling with replacement is deliberate: a sentence can be revisited with a
-/// different mask, which gives more training signal per sentence than a single
-/// pass over the corpus.
+/// Draws a fresh training pair and mask, caching the WordPiece encoding lazily.
 fn sample_training_example(
     train_pairs: &[ParallelPair],
+    encoded_cache: &mut [Option<EncodedPair>],
     vocab: &BertVocab,
     max_len: usize,
     mask_probability: f32,
     rng: &mut impl RngExt,
 ) -> Option<BertExample> {
-    // A very short pair can still contain no maskable pieces after truncation.
-    // Try a few other pairs before giving up so one unlucky draw does not abort
-    // a long run.
     for _ in 0..8 {
-        let pair = &train_pairs[rng.random_range(0..train_pairs.len())];
-        if let Some(example) = build_mlm_example(pair, vocab, max_len, mask_probability, rng) {
+        let index = rng.random_range(0..train_pairs.len());
+        let encoded = encoded_cache[index].get_or_insert_with(|| {
+            let pair = &train_pairs[index];
+            EncodedPair {
+                english: vocab.encode_tokens(&tokenize(&pair.english)),
+                italian: vocab.encode_tokens(&tokenize(&pair.italian)),
+            }
+        });
+        if let Some(example) = build_mlm_example_from_encoded(
+            &encoded.english,
+            &encoded.italian,
+            vocab,
+            max_len,
+            mask_probability,
+            rng,
+        ) {
             return Some(example);
         }
     }
@@ -610,7 +666,7 @@ pub fn evaluate_bert<R>(
 ) -> Result<BertEvaluation>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if examples.is_empty() {
         return invalid("examples", "must not be empty");
@@ -624,43 +680,53 @@ where
     let mut masked_tokens = 0_usize;
 
     for example in examples {
-        let output = model.forward(graph, device, &example.token_ids, &example.token_type_ids)?;
-        let batch = masked_batch(graph, output.logits, example, vocab_size, device)?;
-        let (loss, _) = masked_cross_entropy(&batch.selected, &batch.one_hot, batch.count)?;
+        let (positions, targets): (Vec<usize>, Vec<usize>) =
+            example.masked.iter().copied().unzip();
+        let output = graph.no_grad(|g| {
+            model.forward_masked(
+                g,
+                device,
+                &example.token_ids,
+                &example.token_type_ids,
+                &positions,
+            )
+        })?;
+        let selected = graph.nodes[output.logits].data.clone();
+        let one_hot = targets_one_hot(&targets, vocab_size, device)?;
+        let count = targets.len();
+        let (loss, _) = masked_cross_entropy(&selected, &one_hot, count)?;
 
         // Each example's loss is a mean over its own masked tokens, so weight
         // it by the count before accumulating.
-        let weighted_loss = loss.mul_scalar(batch.count as f64)?;
+        let weighted_loss = loss.mul_scalar(count as f64)?;
         total_loss = Some(match total_loss {
             Some(total) => total.add(&weighted_loss)?,
             None => weighted_loss,
         });
 
-        let predictions = batch.selected.argmax(1, false)?;
-        let matches = predictions
-            .one_hot(vocab_size)?
-            .mul(&batch.one_hot)?
-            .sum(&[1], false)?;
-        let correct = matches.sum(&[0], true)?;
-        total_correct = Some(match total_correct {
-            Some(total) => total.add(&correct)?,
-            None => correct,
-        });
-
-        // Rank by repeatedly taking the argmax and hiding that candidate. This
-        // stays on the device and avoids reading a `[tokens, vocab]` matrix to
-        // the host just to report top-k accuracy.
-        let mut ranking_logits = batch.selected;
+        // Rank by repeatedly taking the argmax and hiding that candidate.
+        // Iteration 0 records both top-1 and the first top-5 hit, avoiding a
+        // duplicate argmax + one_hot over the full vocabulary.
+        let mut ranking_logits = selected;
         let mut top5_hits: Option<Tensor<R>> = None;
-        for _ in 0..TOP_K {
+        for rank in 0..TOP_K {
             let candidate = ranking_logits.argmax(1, false)?;
             let candidate_one_hot = candidate.one_hot(vocab_size)?;
-            let hit = candidate_one_hot.mul(&batch.one_hot)?.sum(&[1], false)?;
+            let hit = candidate_one_hot.mul(&one_hot)?.sum(&[1], false)?;
+            if rank == 0 {
+                let correct = hit.sum(&[0], true)?;
+                total_correct = Some(match total_correct {
+                    Some(total) => total.add(&correct)?,
+                    None => correct,
+                });
+            }
             top5_hits = Some(match top5_hits {
                 Some(total) => total.add(&hit)?,
                 None => hit,
             });
-            ranking_logits = ranking_logits.sub(&candidate_one_hot.mul_scalar(1e9_f64)?)?;
+            if rank + 1 < TOP_K {
+                ranking_logits = ranking_logits.sub(&candidate_one_hot.mul_scalar(1e9_f64)?)?;
+            }
         }
         let top5_correct = top5_hits
             .expect("top-k loop always records a hit")
@@ -670,7 +736,7 @@ where
             None => top5_correct,
         });
 
-        masked_tokens += batch.count;
+        masked_tokens += count;
         graph.truncate(base_len);
     }
 
@@ -707,15 +773,26 @@ pub fn predict_masked_tokens<R>(
 ) -> Result<Vec<BertPrediction>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     let base_len = parameter_prefix_len(&model.parameters());
     let vocab_size = model.vocab_size();
 
-    let output = model.forward(graph, device, &example.token_ids, &example.token_type_ids)?;
-    let batch = masked_batch(graph, output.logits, example, vocab_size, device)?;
+    let positions: Vec<usize> = example.masked.iter().map(|&(pos, _)| pos).collect();
+    let output = graph.no_grad(|g| {
+        model.forward_masked(
+            g,
+            device,
+            &example.token_ids,
+            &example.token_type_ids,
+            &positions,
+        )
+    })?;
 
-    let probability_rows = batch.selected.softmax(-1)?.to_vec::<f32>();
+    let probability_rows = graph.nodes[output.logits]
+        .data
+        .softmax(-1)?
+        .to_vec::<f32>();
     let predictions = example
         .masked
         .iter()
@@ -744,74 +821,30 @@ where
     Ok(predictions)
 }
 
-/// Masked logits selected from a full `[seq_len, vocab_size]` tensor.
-struct MaskedBatch<R: Runtime> {
-    /// Selected logits with shape `[num_masked, vocab_size]`.
-    selected: Tensor<R>,
-    /// Selection matrix with shape `[num_masked, seq_len]`.
-    selection: Tensor<R>,
-    /// One-hot target rows with shape `[num_masked, vocab_size]`.
-    one_hot: Tensor<R>,
-    /// Number of masked positions.
-    count: usize,
-}
-
-fn masked_batch<R>(
-    graph: &Graph<R>,
-    logits: NodeId,
-    example: &BertExample,
+fn targets_one_hot<R>(
+    targets: &[usize],
     vocab_size: usize,
     device: &R::Device,
-) -> Result<MaskedBatch<R>>
+) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
-    let shape = graph.nodes[logits].data.shape();
-    if shape.len() != 2 || shape[1] != vocab_size {
-        return invalid(
-            "logits",
-            format!("expected shape [seq_len, {vocab_size}], got {shape:?}"),
-        );
-    }
-    if example.masked.is_empty() {
+    if targets.is_empty() {
         return invalid("masked", "must contain at least one position");
     }
-
-    let sequence_len = shape[0];
-    let count = example.masked.len();
-    let mut selection = vec![0.0_f32; count * sequence_len];
-    let mut targets = Vec::with_capacity(count);
-
-    for (row, &(position, target)) in example.masked.iter().enumerate() {
-        if position >= sequence_len {
-            return invalid(
-                "masked",
-                format!("position {position} is outside a sequence of length {sequence_len}"),
-            );
-        }
+    let mut target_ids = Vec::with_capacity(targets.len());
+    for &target in targets {
         if target >= vocab_size {
             return invalid(
                 "masked",
                 format!("target {target} is outside the vocabulary"),
             );
         }
-
-        selection[row * sequence_len + position] = 1.0;
-        targets.push(target as i32);
+        target_ids.push(target as i32);
     }
-
-    let selection = Tensor::from_slice(&selection, &[count, sequence_len], device)?;
-    let targets = Tensor::from_slice(&targets, &[count], device)?;
-    let one_hot = targets.one_hot(vocab_size)?;
-    let selected = selection.matmul(&graph.nodes[logits].data)?;
-
-    Ok(MaskedBatch {
-        selected,
-        selection,
-        one_hot,
-        count,
-    })
+    let target_tensor = Tensor::from_slice(&target_ids, &[target_ids.len()], device)?;
+    target_tensor.one_hot(vocab_size)
 }
 
 /// Computes mean masked cross-entropy and its gradient with respect to the
@@ -823,7 +856,7 @@ fn masked_cross_entropy<R>(
 ) -> Result<(Tensor<R>, Tensor<R>)>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if count == 0 {
         return invalid("count", "must be greater than zero");
@@ -844,38 +877,27 @@ where
 fn masked_loss_and_gradient<R>(
     graph: &Graph<R>,
     logits: NodeId,
-    example: &BertExample,
+    targets: &[usize],
     vocab_size: usize,
     device: &R::Device,
 ) -> Result<(Tensor<R>, Tensor<R>)>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
-    let batch = masked_batch(graph, logits, example, vocab_size, device)?;
-    let (loss, selected_gradient) =
-        masked_cross_entropy(&batch.selected, &batch.one_hot, batch.count)?;
-
-    // Scatter the selected rows back into a full [seq_len, vocab_size]
-    // gradient by multiplying with the transpose of the selection matrix.
-    let gradient = batch
-        .selection
-        .transpose(0, 1)?
-        .contiguous()?
-        .matmul(&selected_gradient)?;
-
-    let logits_shape = graph.nodes[logits].data.shape();
-    if gradient.shape() != logits_shape {
+    let logits_data = &graph.nodes[logits].data;
+    let expected_shape = [targets.len(), vocab_size];
+    if logits_data.shape() != expected_shape {
         return invalid(
-            "gradient",
+            "logits",
             format!(
-                "expected shape {logits_shape:?}, got {:?}",
-                gradient.shape()
+                "expected shape {expected_shape:?}, got {:?}",
+                logits_data.shape()
             ),
         );
     }
-
-    Ok((loss, gradient))
+    let one_hot = targets_one_hot(targets, vocab_size, device)?;
+    masked_cross_entropy(logits_data, &one_hot, targets.len())
 }
 
 fn parameter_prefix_len(parameters: &[crate::autograd::NodeId]) -> usize {
@@ -901,7 +923,7 @@ fn invalid<T>(argument: &'static str, reason: impl Into<String>) -> Result<T> {
 pub fn run_mlm<R>(device: &R::Device) -> std::result::Result<(), Box<dyn StdError>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     let arguments = ExampleArgs::parse(ExampleKind::MaskedLanguageModel)?;
     let data_path = arguments
@@ -1023,7 +1045,7 @@ where
             progress_interval: validation_interval,
             mask_probability: MASK_PROBABILITY,
             optimizer: AdamWConfig {
-                learning_rate: 1e-3,
+                learning_rate: arguments.learning_rate.unwrap_or(1e-3),
                 weight_decay: 0.01,
                 ..Default::default()
             },
@@ -1115,7 +1137,7 @@ fn print_examples<R>(
 ) -> std::result::Result<(), Box<dyn StdError>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     println!();
     println!("Sample masked-token predictions:");
@@ -1457,6 +1479,49 @@ mod tests {
             "training should update at least one parameter"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_gradcheck_masked_cross_entropy() -> Result<()> {
+        use crate::autograd::gradcheck::assert_close_slice;
+
+        let device = CpuDevice::new();
+        let vocab_size = 5;
+        let targets = [2_usize, 4, 1];
+        let mut logits_vals = vec![
+            0.3_f32, -0.5, 1.1, 0.2, -0.8, -0.2, 0.7, -0.4, 0.9, 0.1, 0.5, -0.6, 0.0, 0.4, -0.3,
+        ];
+
+        let mut g = Graph::<numr::runtime::cpu::CpuRuntime>::new();
+        let logits_node = g.variable(Tensor::from_slice(&logits_vals, &[3, vocab_size], &device)?)?;
+        let (_loss, grad) =
+            masked_loss_and_gradient(&g, logits_node, &targets, vocab_size, &device)?;
+        let analytic = grad.to_vec::<f32>();
+
+        let eps = 2e-3_f32;
+        let mut numeric = Vec::with_capacity(logits_vals.len());
+        for idx in 0..logits_vals.len() {
+            let orig = logits_vals[idx];
+            logits_vals[idx] = orig + eps;
+            g.nodes[logits_node].data =
+                Tensor::from_slice(&logits_vals, &[3, vocab_size], &device)?;
+            let loss_plus = masked_loss_and_gradient(&g, logits_node, &targets, vocab_size, &device)?
+                .0
+                .to_vec::<f32>()[0];
+
+            logits_vals[idx] = orig - eps;
+            g.nodes[logits_node].data =
+                Tensor::from_slice(&logits_vals, &[3, vocab_size], &device)?;
+            let loss_minus = masked_loss_and_gradient(&g, logits_node, &targets, vocab_size, &device)?
+                .0
+                .to_vec::<f32>()[0];
+
+            logits_vals[idx] = orig;
+            numeric.push((loss_plus - loss_minus) / (2.0 * eps));
+        }
+
+        assert_close_slice(&analytic, &numeric, 2e-3, 2e-2, "mlm_cross_entropy");
         Ok(())
     }
 }

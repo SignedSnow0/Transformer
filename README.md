@@ -50,11 +50,12 @@ previous prediction back in until it emits `[SEP]`.
 
 - Data: synthetic sequences of distinct digits, lengths sampled from 1 to
   `--seq-len` (default 8)
-- Default training length: 10,000 steps
+- Default training length: 500 steps (`--batch-size 64`, `--lr 3e-3`)
 - Default model: 2 encoder + 2 decoder layers, `d_model=64`, `d_ff=128`,
   4 heads, `max_len=16`, `dropout=0`
-- Loss: teacher-forced next-token cross-entropy, including the end token
-- Metrics: teacher-forced token accuracy and greedy exact-match accuracy
+- Loss: masked teacher-forced next-token cross-entropy, including the end token
+- Metrics: batched teacher-forced token accuracy and batched KV-cached greedy
+  exact-match accuracy
 - Validation selects the checkpoint; the test split is scored once
 
 Dropout defaults to zero for this toy demo because training uses one example per
@@ -141,8 +142,8 @@ learns useful features. The MLM learning rate defaults to `1e-3` with 500
 warmup steps; the spam example defaults to `1e-4` with 50 warmup steps. The
 fixed-length reversal demo uses the smaller defaults listed above, a learning
 rate of `3e-3`, and 100 warmup steps. The encoder-decoder reversal demo uses
-2 encoder + 2 decoder layers, `dropout=0`, a learning rate of `1e-3`, and
-10,000 steps. For quick experiments, pass a smaller capacity, fewer steps, or a
+2 encoder + 2 decoder layers, `dropout=0`, a learning rate of `3e-3`,
+`--batch-size 64`, and 500 steps. For quick experiments, pass a smaller capacity, fewer steps, or a
 different corpus:
 
 ```bash
@@ -157,7 +158,8 @@ cargo run --release -- --cpu --seq2seq --seq-len 4 --max-len 8 10000
 For MLM and spam, the positional arguments are `[DATA_TSV] [STEPS]`; both
 reversal demos take only `[STEPS]`. Capacity flags are `--d-model`, `--d-ff`,
 `--n-heads`, `--layers`, `--max-len`, and `--dropout`; `--lr` overrides the peak
-learning rate. For `--reverse`, `--seq-len` sets the fixed content length and
+learning rate and `--batch-size` overrides the mini-batch size (used by
+`--seq2seq`). For `--reverse`, `--seq-len` sets the fixed content length and
 `--max-len` must be at least `--seq-len + 2`. For `--seq2seq`, `--seq-len` sets
 the maximum content length and `--max-len` must be at least `--seq-len + 1`.
 `--n-heads` must divide `--d-model`, and `--max-len` must be at least four.

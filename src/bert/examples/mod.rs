@@ -255,6 +255,7 @@ pub(crate) struct ExampleArgs {
     pub data_path: Option<PathBuf>,
     pub steps: Option<usize>,
     pub learning_rate: Option<f32>,
+    pub batch_size: Option<usize>,
     pub capacity: ModelCapacity,
     /// Content length for the synthetic reversal task.
     pub sequence_length: Option<usize>,
@@ -274,6 +275,7 @@ impl ExampleArgs {
             .collect();
         let mut capacity = kind.default_capacity();
         let mut args_learning_rate = None;
+        let mut args_batch_size = None;
         let mut sequence_length = None;
         let mut positional: Vec<String> = Vec::new();
         let mut index = 0;
@@ -321,6 +323,22 @@ impl ExampleArgs {
                         return Err("--lr must be a positive finite number".into());
                     }
                     args_learning_rate = Some(learning_rate);
+                }
+                "--batch-size" => {
+                    let value = match inline_value {
+                        Some(value) => value,
+                        None => {
+                            index += 1;
+                            raw.get(index)
+                                .cloned()
+                                .ok_or_else(|| format!("{name} requires a value"))?
+                        }
+                    };
+                    let batch: usize = parse_value(name, &value)?;
+                    if batch == 0 {
+                        return Err("--batch-size must be greater than zero".into());
+                    }
+                    args_batch_size = Some(batch);
                 }
                 "--seq-len" => {
                     if kind != ExampleKind::Reverse && kind != ExampleKind::Seq2Seq {
@@ -383,6 +401,7 @@ impl ExampleArgs {
             data_path,
             steps,
             learning_rate: args_learning_rate,
+            batch_size: args_batch_size,
             capacity,
             sequence_length,
         })

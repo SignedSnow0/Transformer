@@ -29,7 +29,7 @@ use crate::training::{AdamW, AdamWConfig, LRSchedule};
 use crate::transformer::{linear, normal_init};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
-use numr::ops::{CompareOps, ScalarOps, TensorOps};
+use numr::ops::{CompareOps, GemmEpilogueOps, ScalarOps, TensorOps};
 use numr::prelude::*;
 use numr::runtime::Runtime;
 use rand::RngExt;
@@ -217,7 +217,7 @@ impl ReverseHead {
     ) -> Result<Self>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         if d_model == 0 || vocab_size == 0 {
             return invalid("head dimensions", "must be greater than zero");
@@ -242,7 +242,7 @@ impl ReverseHead {
     pub fn forward<R>(&self, graph: &mut Graph<R>, hidden: NodeId) -> Result<NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         linear(graph, hidden, self.weight, self.bias)
     }
@@ -398,7 +398,7 @@ pub fn train_reverse<R>(
 ) -> Result<ReverseHistory>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     validate_examples(data.train_examples, "train_examples", model)?;
     validate_examples(data.validation_examples, "validation_examples", model)?;
@@ -443,7 +443,8 @@ where
         optimizer.zero_grad(graph)?;
         let hidden =
             model.encode_with_dropout(graph, device, &token_ids, &token_type_ids, true, rng)?;
-        let logits = head.forward(graph, hidden)?;
+        let content_hidden = graph.narrow(hidden, 0, 1, example.tokens.len())?;
+        let logits = head.forward(graph, content_hidden)?;
         let (loss, gradient) =
             reverse_loss_and_gradient(graph, logits, example, model.vocab_size(), device)?;
         graph.backward_with_grad(logits, gradient)?;
@@ -487,25 +488,36 @@ where
     history.steps_run = last_step;
     history.stopped_early = stopped_early;
 
-    let final_step = best_checkpoint
-        .as_ref()
-        .filter(|_| config.restore_best)
-        .map_or(last_step, Checkpoint::step);
-    if config.restore_best
+    let restored_best = if config.restore_best
         && let Some(checkpoint) = best_checkpoint.as_ref()
     {
         checkpoint.restore(graph, &parameters)?;
         graph.truncate(base_len);
-    }
+        true
+    } else {
+        false
+    };
 
-    history.final_evaluation = Some(evaluate_reverse(
-        graph,
-        device,
-        model,
-        head,
-        data.validation_examples,
-        final_step,
-    )?);
+    let final_evaluation = if restored_best
+        && let Some(best) = history.best_evaluation
+    {
+        best
+    } else if let Some(&last_eval) = history.evaluations.last()
+        && last_eval.step == last_step
+    {
+        last_eval
+    } else {
+        evaluate_reverse(
+            graph,
+            device,
+            model,
+            head,
+            data.validation_examples,
+            last_step,
+        )?
+    };
+    let final_step = final_evaluation.step;
+    history.final_evaluation = Some(final_evaluation);
     history.final_test_evaluation = Some(evaluate_reverse(
         graph,
         device,
@@ -572,7 +584,7 @@ pub fn evaluate_reverse<R>(
 ) -> Result<ReverseEvaluation>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if examples.is_empty() {
         return invalid("examples", "must not be empty");
@@ -584,40 +596,53 @@ where
     let vocab_size = model.vocab_size();
     let mut total_loss: Option<Tensor<R>> = None;
     let mut total_correct: Option<Tensor<R>> = None;
-    let mut exact_matches = 0;
+    let mut per_example_correct: Vec<Tensor<R>> = Vec::with_capacity(examples.len());
+    let mut per_example_counts: Vec<usize> = Vec::with_capacity(examples.len());
     let mut tokens = 0_usize;
 
     for example in examples {
         let token_ids = example.input_ids();
         let token_type_ids = example.token_type_ids();
-        let hidden = model.encode(graph, device, &token_ids, &token_type_ids)?;
-        let logits = head.forward(graph, hidden)?;
-        let batch = reverse_batch(graph, logits, example, vocab_size, device)?;
-        let (loss, _) = cross_entropy(&batch.selected, &batch.one_hot, batch.count)?;
+        let count = example.tokens.len();
+        let logits = graph.no_grad(|g| {
+            let hidden = model.encode(g, device, &token_ids, &token_type_ids)?;
+            let content_hidden = g.narrow(hidden, 0, 1, count)?;
+            head.forward(g, content_hidden)
+        })?;
+        let selected = graph.nodes[logits].data.clone();
+        let one_hot = reverse_targets_one_hot(example, vocab_size, device)?;
+        let (loss, _) = cross_entropy(&selected, &one_hot, count)?;
 
-        let weighted_loss = loss.mul_scalar(batch.count as f64)?;
+        let weighted_loss = loss.mul_scalar(count as f64)?;
         total_loss = Some(match total_loss {
             Some(total) => total.add(&weighted_loss)?,
             None => weighted_loss,
         });
 
-        let predictions = batch.selected.argmax(1, false)?;
+        let predictions = selected.argmax(1, false)?;
         let matches = predictions
             .one_hot(vocab_size)?
-            .mul(&batch.one_hot)?
+            .mul(&one_hot)?
             .sum(&[1], false)?;
         let correct = matches.sum(&[0], true)?;
         total_correct = Some(match total_correct {
             Some(total) => total.add(&correct)?,
-            None => correct,
+            None => correct.clone(),
         });
-        if matches.to_vec::<f32>().iter().all(|&value| value > 0.5) {
-            exact_matches += 1;
-        }
+        per_example_correct.push(correct);
+        per_example_counts.push(count);
 
-        tokens += batch.count;
+        tokens += count;
         graph.truncate(base_len);
     }
+
+    let correct_refs: Vec<&Tensor<R>> = per_example_correct.iter().collect();
+    let per_example_scores = Tensor::cat(&correct_refs, 0)?.to_vec::<f32>();
+    let exact_matches = per_example_scores
+        .iter()
+        .zip(&per_example_counts)
+        .filter(|&(score, &count)| (*score - count as f32).abs() < 0.5)
+        .count();
 
     let total_loss = total_loss.expect("examples are non-empty").to_vec::<f32>()[0];
     let total_correct = total_correct
@@ -653,7 +678,7 @@ pub fn predict_reverse<R>(
 ) -> Result<Vec<ReversePrediction>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if example.tokens.is_empty() {
         return invalid("tokens", "must not be empty");
@@ -666,10 +691,12 @@ where
 
     let token_ids = example.input_ids();
     let token_type_ids = example.token_type_ids();
-    let hidden = model.encode(graph, device, &token_ids, &token_type_ids)?;
-    let logits = head.forward(graph, hidden)?;
-    let batch = reverse_batch(graph, logits, example, vocab_size, device)?;
-    let probabilities = batch.selected.softmax(-1)?.to_vec::<f32>();
+    let logits = graph.no_grad(|g| {
+        let hidden = model.encode(g, device, &token_ids, &token_type_ids)?;
+        let content_hidden = g.narrow(hidden, 0, 1, example.tokens.len())?;
+        head.forward(g, content_hidden)
+    })?;
+    let probabilities = graph.nodes[logits].data.softmax(-1)?.to_vec::<f32>();
     let targets = example.targets();
 
     let predictions = targets
@@ -695,73 +722,31 @@ where
     Ok(predictions)
 }
 
-/// Content-position logits and their targets for one reversal example.
-struct ReverseBatch<R: Runtime> {
-    /// Selected logits with shape `[content_len, vocab_size]`.
-    selected: Tensor<R>,
-    /// Selection matrix with shape `[content_len, input_len]`.
-    selection: Tensor<R>,
-    /// One-hot targets with shape `[content_len, vocab_size]`.
-    one_hot: Tensor<R>,
-    /// Number of content positions.
-    count: usize,
-}
-
-fn reverse_batch<R>(
-    graph: &Graph<R>,
-    logits: NodeId,
+fn reverse_targets_one_hot<R>(
     example: &ReverseExample,
     vocab_size: usize,
     device: &R::Device,
-) -> Result<ReverseBatch<R>>
+) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
-    let shape = graph.nodes[logits].data.shape();
-    if shape.len() != 2 || shape[1] != vocab_size {
-        return invalid(
-            "logits",
-            format!("expected shape [seq_len, {vocab_size}], got {shape:?}"),
-        );
-    }
     if example.tokens.is_empty() {
         return invalid("tokens", "must not be empty");
     }
 
-    let sequence_len = shape[0];
     let count = example.tokens.len();
-    if sequence_len != count + 2 {
-        return invalid(
-            "logits",
-            format!(
-                "expected {} rows for a sequence with [CLS] and [SEP], got {sequence_len}",
-                count + 2
-            ),
-        );
-    }
-
-    let mut selection = vec![0.0_f32; count * sequence_len];
     let mut targets = Vec::with_capacity(count);
     for row in 0..count {
-        if example.tokens[count - 1 - row] >= vocab_size {
+        let target = example.tokens[count - 1 - row];
+        if target >= vocab_size {
             return invalid("target", "is outside the vocabulary");
         }
-        selection[row * sequence_len + row + 1] = 1.0;
-        targets.push(example.tokens[count - 1 - row] as i32);
+        targets.push(target as i32);
     }
 
-    let selection = Tensor::from_slice(&selection, &[count, sequence_len], device)?;
     let targets = Tensor::from_slice(&targets, &[count], device)?;
-    let one_hot = targets.one_hot(vocab_size)?;
-    let selected = selection.matmul(&graph.nodes[logits].data)?;
-
-    Ok(ReverseBatch {
-        selected,
-        selection,
-        one_hot,
-        count,
-    })
+    targets.one_hot(vocab_size)
 }
 
 /// Computes mean cross-entropy and its gradient with respect to selected logits.
@@ -772,7 +757,7 @@ fn cross_entropy<R>(
 ) -> Result<(Tensor<R>, Tensor<R>)>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if count == 0 {
         return invalid("count", "must be greater than zero");
@@ -799,31 +784,21 @@ fn reverse_loss_and_gradient<R>(
 ) -> Result<(Tensor<R>, Tensor<R>)>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
-    let batch = reverse_batch(graph, logits, example, vocab_size, device)?;
-    let (loss, selected_gradient) = cross_entropy(&batch.selected, &batch.one_hot, batch.count)?;
-
-    // Scatter the selected rows back into a full [seq_len, vocab_size]
-    // gradient by multiplying with the transpose of the selection matrix.
-    let gradient = batch
-        .selection
-        .transpose(0, 1)?
-        .contiguous()?
-        .matmul(&selected_gradient)?;
-
-    let logits_shape = graph.nodes[logits].data.shape();
-    if gradient.shape() != logits_shape {
+    let logits_data = &graph.nodes[logits].data;
+    let count = example.tokens.len();
+    if logits_data.shape() != [count, vocab_size] {
         return invalid(
-            "gradient",
+            "logits",
             format!(
-                "expected shape {logits_shape:?}, got {:?}",
-                gradient.shape()
+                "expected shape [{count}, {vocab_size}], got {:?}",
+                logits_data.shape()
             ),
         );
     }
-
-    Ok((loss, gradient))
+    let one_hot = reverse_targets_one_hot(example, vocab_size, device)?;
+    cross_entropy(logits_data, &one_hot, count)
 }
 
 fn parameter_prefix_len(parameters: &[NodeId]) -> usize {
@@ -850,7 +825,7 @@ fn invalid<T>(argument: &'static str, reason: impl Into<String>) -> Result<T> {
 pub fn run_reverse<R>(device: &R::Device) -> std::result::Result<(), Box<dyn StdError>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     let arguments = ExampleArgs::parse(ExampleKind::Reverse)?;
     let steps = arguments.steps.unwrap_or(DEFAULT_REVERSE_STEPS);
@@ -1063,7 +1038,7 @@ mod tests {
         max_len: usize,
     ) -> Result<(Bert, ReverseHead)>
     where
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let model = Bert::new(
             graph,
@@ -1220,6 +1195,45 @@ mod tests {
         assert!(predictions.iter().all(|prediction| {
             prediction.predicted < vocab.len() && (0.0..=1.0).contains(&prediction.confidence)
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_gradcheck_reverse_loss() -> Result<()> {
+        use crate::autograd::gradcheck::assert_close_slice;
+
+        let device = CpuDevice::new();
+        let vocab_size = 6;
+        let example = ReverseExample { tokens: vec![1, 3, 5] };
+        let mut logits_vals: Vec<f32> = (0..3 * vocab_size)
+            .map(|i| ((i * 5 + 1) % 9) as f32 * 0.2 - 0.8)
+            .collect();
+        let mut g = Graph::<CpuRuntime>::new();
+        let node = g.variable(Tensor::from_slice(&logits_vals, &[3, vocab_size], &device)?)?;
+        let (_, grad) = reverse_loss_and_gradient(&g, node, &example, vocab_size, &device)?;
+        let analytic = grad.to_vec::<f32>();
+
+        let eps = 2e-3_f32;
+        let mut numeric = Vec::with_capacity(logits_vals.len());
+        for idx in 0..logits_vals.len() {
+            let orig = logits_vals[idx];
+            logits_vals[idx] = orig + eps;
+            g.nodes[node].data = Tensor::from_slice(&logits_vals, &[3, vocab_size], &device)?;
+            let loss_plus = reverse_loss_and_gradient(&g, node, &example, vocab_size, &device)?
+                .0
+                .to_vec::<f32>()[0];
+
+            logits_vals[idx] = orig - eps;
+            g.nodes[node].data = Tensor::from_slice(&logits_vals, &[3, vocab_size], &device)?;
+            let loss_minus = reverse_loss_and_gradient(&g, node, &example, vocab_size, &device)?
+                .0
+                .to_vec::<f32>()[0];
+
+            logits_vals[idx] = orig;
+            numeric.push((loss_plus - loss_minus) / (2.0 * eps));
+        }
+
+        assert_close_slice(&analytic, &numeric, 2e-3, 2e-2, "reverse_ce");
         Ok(())
     }
 }

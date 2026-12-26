@@ -20,7 +20,7 @@ use crate::bert::examples::{
 use crate::training::{AdamW, AdamWConfig, LRSchedule};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
-use numr::ops::{CompareOps, ScalarOps, TensorOps};
+use numr::ops::{CompareOps, GemmEpilogueOps, ScalarOps, TensorOps};
 use numr::prelude::*;
 use numr::runtime::Runtime;
 use rand::RngExt;
@@ -36,7 +36,9 @@ const SEQ2SEQ_POOL_EXAMPLES: usize = 1_024;
 /// Number of held-out sequences displayed after training.
 const DISPLAY_EXAMPLES: usize = 5;
 /// Default optimizer steps for the encoder-decoder reversal demo.
-pub const DEFAULT_SEQ2SEQ_STEPS: usize = 10_000;
+pub const DEFAULT_SEQ2SEQ_STEPS: usize = 500;
+/// Default mini-batch size for the encoder-decoder reversal demo.
+pub const DEFAULT_SEQ2SEQ_BATCH_SIZE: usize = 64;
 /// Default maximum number of content tokens in a source sequence.
 pub const DEFAULT_SEQ2SEQ_SEQ_LEN: usize = 8;
 
@@ -206,6 +208,8 @@ fn generate_unique_examples(
 pub struct Seq2SeqTrainConfig {
     /// Number of optimizer steps.
     pub steps: usize,
+    /// Number of sequences processed per optimizer step.
+    pub batch_size: usize,
     /// Print a progress line every this many steps. Zero disables progress.
     pub progress_interval: usize,
     /// AdamW hyperparameters; the learning rate acts as the schedule's peak.
@@ -227,14 +231,15 @@ impl Default for Seq2SeqTrainConfig {
         let validation_interval = DEFAULT_SEQ2SEQ_STEPS.div_ceil(20);
         Self {
             steps: DEFAULT_SEQ2SEQ_STEPS,
+            batch_size: DEFAULT_SEQ2SEQ_BATCH_SIZE,
             progress_interval: 0,
             optimizer: AdamWConfig {
-                learning_rate: 1e-3,
+                learning_rate: 3e-3,
                 weight_decay: 0.01,
                 ..AdamWConfig::default()
             },
             schedule: LRSchedule {
-                warmup_steps: 100.min(validation_interval),
+                warmup_steps: 50.min(validation_interval),
                 min_lr_ratio: 0.1,
             },
             validation_interval,
@@ -247,6 +252,9 @@ impl Default for Seq2SeqTrainConfig {
 
 impl Seq2SeqTrainConfig {
     fn validate(&self) -> Result<()> {
+        if self.batch_size == 0 {
+            return invalid("batch_size", "must be greater than zero");
+        }
         if !self.min_delta.is_finite() || self.min_delta < 0.0 {
             return invalid("min_delta", "must be finite and non-negative");
         }
@@ -325,7 +333,7 @@ pub fn train_seq2seq<R>(
 ) -> Result<Seq2SeqHistory>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     validate_examples(data.train_examples, "train_examples", model)?;
     validate_examples(data.validation_examples, "validation_examples", model)?;
@@ -355,6 +363,8 @@ where
     let mut last_step = 0;
     let mut stopped_early = false;
 
+    let mut batch_buf: Vec<&ReverseExample> = Vec::with_capacity(config.batch_size);
+
     for step in 1..=config.steps {
         let learning_rate = config
             .schedule
@@ -362,22 +372,60 @@ where
         optimizer.set_learning_rate(learning_rate)?;
         history.learning_rates.push(learning_rate);
 
-        let example = &data.train_examples[rng.random_range(0..data.train_examples.len())];
-        let source_ids = example.source_ids();
-        let decoder_input_ids = example.decoder_input_ids();
-        let target_ids = example.target_ids();
-
         optimizer.zero_grad(graph)?;
-        let logits = model.forward_with_dropout(
-            graph,
-            device,
-            &source_ids,
-            &decoder_input_ids,
-            true,
-            rng,
-        )?;
-        let (loss, gradient) =
-            cross_entropy_and_gradient(graph, logits, &target_ids, model.vocab_size(), device)?;
+        let (logits, loss, gradient) = if config.batch_size == 1 {
+            let example = &data.train_examples[rng.random_range(0..data.train_examples.len())];
+            let source_ids = example.source_ids();
+            let decoder_input_ids = example.decoder_input_ids();
+            let target_ids = example.target_ids();
+            let logits = model.forward_with_dropout(
+                graph,
+                device,
+                &source_ids,
+                &decoder_input_ids,
+                true,
+                rng,
+            )?;
+            let (loss, gradient) =
+                cross_entropy_and_gradient(graph, logits, &target_ids, model.vocab_size(), device)?;
+            (logits, loss, gradient)
+        } else {
+            batch_buf.clear();
+            for _ in 0..config.batch_size {
+                batch_buf
+                    .push(&data.train_examples[rng.random_range(0..data.train_examples.len())]);
+            }
+            let packed = pack_batch(&batch_buf, device)?;
+            let memory = model.encode_batch_with_dropout(
+                graph,
+                device,
+                &packed.source_ids,
+                packed.batch_size,
+                packed.seq_len,
+                Some(&packed.source_mask),
+                true,
+                rng,
+            )?;
+            let logits = model.decode_batch_with_dropout(
+                graph,
+                device,
+                &packed.decoder_input_ids,
+                packed.batch_size,
+                packed.seq_len,
+                memory,
+                Some(&packed.source_mask),
+                true,
+                rng,
+            )?;
+            let (loss, gradient) = batched_cross_entropy_and_gradient(
+                graph,
+                logits,
+                &packed,
+                model.vocab_size(),
+                device,
+            )?;
+            (logits, loss, gradient)
+        };
         graph.backward_with_grad(logits, gradient)?;
         optimizer.step(graph)?;
         graph.truncate(base_len);
@@ -419,24 +467,29 @@ where
     history.steps_run = last_step;
     history.stopped_early = stopped_early;
 
-    let final_step = best_checkpoint
-        .as_ref()
-        .filter(|_| config.restore_best)
-        .map_or(last_step, Checkpoint::step);
-    if config.restore_best
+    let restored_best = if config.restore_best
         && let Some(checkpoint) = best_checkpoint.as_ref()
     {
         checkpoint.restore(graph, &parameters)?;
         graph.truncate(base_len);
-    }
+        true
+    } else {
+        false
+    };
 
-    history.final_evaluation = Some(evaluate_seq2seq(
-        graph,
-        device,
-        model,
-        data.validation_examples,
-        final_step,
-    )?);
+    let final_evaluation = if restored_best
+        && let Some(best) = history.best_evaluation
+    {
+        best
+    } else if let Some(&last_eval) = history.evaluations.last()
+        && last_eval.step == last_step
+    {
+        last_eval
+    } else {
+        evaluate_seq2seq(graph, device, model, data.validation_examples, last_step)?
+    };
+    let final_step = final_evaluation.step;
+    history.final_evaluation = Some(final_evaluation);
     history.final_test_evaluation = Some(evaluate_seq2seq(
         graph,
         device,
@@ -486,11 +539,117 @@ fn validate_examples(
     Ok(())
 }
 
-/// Evaluates teacher-forced loss, token accuracy, and greedy exact match.
-///
-/// # Errors
-///
-/// Returns an error if `examples` is empty or a model operation fails.
+/// Padded mini-batch for batched encoder-decoder forward/backward and evaluation.
+struct PackedBatch<R: Runtime> {
+    batch_size: usize,
+    seq_len: usize,
+    source_ids: Vec<i64>,
+    decoder_input_ids: Vec<i64>,
+    target_ids: Vec<i32>,
+    valid_mask: Tensor<R>,
+    valid_tokens: usize,
+    source_mask: Tensor<R>,
+}
+
+fn pack_batch<R>(examples: &[&ReverseExample], device: &R::Device) -> Result<PackedBatch<R>>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+{
+    let batch_size = examples.len();
+    let max_content_len = examples
+        .iter()
+        .map(|example| example.tokens.len())
+        .max()
+        .unwrap_or(0);
+    let seq_len = max_content_len + 1;
+
+    let mut source_ids = vec![0_i64; batch_size * seq_len];
+    let mut decoder_input_ids = vec![0_i64; batch_size * seq_len];
+    let mut target_ids = vec![0_i32; batch_size * seq_len];
+    let mut source_mask = vec![-1e9_f32; batch_size * seq_len];
+    let mut valid_mask = vec![0.0_f32; batch_size * seq_len];
+    let mut valid_tokens = 0_usize;
+
+    for (row, example) in examples.iter().enumerate() {
+        let len = example.tokens.len() + 1;
+        let base = row * seq_len;
+        for (col, &tok) in example.tokens.iter().enumerate() {
+            source_ids[base + col] = tok as i64;
+        }
+        source_ids[base + example.tokens.len()] = BERT_SEP_TOKEN as i64;
+
+        decoder_input_ids[base] = BERT_CLS_TOKEN as i64;
+        for (col, &tok) in example.tokens.iter().rev().enumerate() {
+            decoder_input_ids[base + 1 + col] = tok as i64;
+            target_ids[base + col] = tok as i32;
+        }
+        target_ids[base + example.tokens.len()] = BERT_SEP_TOKEN as i32;
+
+        for col in 0..len {
+            source_mask[base + col] = 0.0;
+            valid_mask[base + col] = 1.0;
+        }
+        valid_tokens += len;
+    }
+
+    let source_mask = Tensor::from_slice(&source_mask, &[batch_size, 1, 1, seq_len], device)?;
+    let valid_mask = Tensor::from_slice(&valid_mask, &[batch_size * seq_len], device)?;
+
+    Ok(PackedBatch {
+        batch_size,
+        seq_len,
+        source_ids,
+        decoder_input_ids,
+        target_ids,
+        valid_mask,
+        valid_tokens,
+        source_mask,
+    })
+}
+
+fn batched_cross_entropy_and_gradient<R>(
+    graph: &Graph<R>,
+    logits: NodeId,
+    packed: &PackedBatch<R>,
+    vocab_size: usize,
+    device: &R::Device,
+) -> Result<(Tensor<R>, Tensor<R>)>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+{
+    let total_slots = packed.batch_size * packed.seq_len;
+    let flat_logits = graph.nodes[logits]
+        .data
+        .contiguous()?
+        .reshape(&[total_slots, vocab_size])?;
+    let targets = Tensor::from_slice(&packed.target_ids, &[total_slots], device)?;
+    let one_hot = targets.one_hot(vocab_size)?;
+    let log_probabilities = flat_logits.log_softmax(-1)?;
+    let target_log_probs = log_probabilities
+        .mul(&one_hot)?
+        .sum(&[1], false)?
+        .mul(&packed.valid_mask)?;
+    let count = packed.valid_tokens as f64;
+    let loss = target_log_probs
+        .sum(&[0], true)?
+        .mul_scalar(-1.0 / count)?;
+
+    let valid_col = packed.valid_mask.reshape(&[total_slots, 1])?;
+    let gradient = log_probabilities
+        .exp()?
+        .sub(&one_hot)?
+        .mul(&valid_col)?
+        .mul_scalar(1.0 / count)?
+        .reshape(&[packed.batch_size, packed.seq_len, vocab_size])?;
+
+    Ok((loss, gradient))
+}
+
+/// Evaluates teacher-forced loss, token accuracy, and greedy exact match in
+/// padded mini-batches so validation uses a small, constant number of GPU
+/// dispatches and syncs instead of one round-trip per token.
 pub fn evaluate_seq2seq<R>(
     graph: &mut Graph<R>,
     device: &R::Device,
@@ -500,62 +659,182 @@ pub fn evaluate_seq2seq<R>(
 ) -> Result<Seq2SeqEvaluation>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if examples.is_empty() {
         return invalid("examples", "must not be empty");
     }
 
+    const EVAL_CHUNK: usize = 128;
     let base_len = parameter_prefix_len(&model.parameters());
-    let mut total_loss = 0.0_f32;
-    let mut total_correct = 0_usize;
+    let vocab_size = model.vocab_size();
+    let mut total_loss: Option<Tensor<R>> = None;
+    let mut total_correct: Option<Tensor<R>> = None;
     let mut tokens = 0_usize;
     let mut exact_matches = 0_usize;
+    let mut unused_rng = StdRng::seed_from_u64(0);
 
-    for example in examples {
-        let source_ids = example.source_ids();
-        let memory = model.encode(graph, device, &source_ids)?;
-        let target_ids = example.target_ids();
-        let logits = model.decode(graph, device, &example.decoder_input_ids(), memory)?;
-        let (loss, _) =
-            cross_entropy_and_gradient(graph, logits, &target_ids, model.vocab_size(), device)?;
-        total_loss += loss.to_vec::<f32>()[0] * target_ids.len() as f32;
+    for chunk in examples.chunks(EVAL_CHUNK) {
+        let refs: Vec<&ReverseExample> = chunk.iter().collect();
+        let packed = pack_batch(&refs, device)?;
+        let (memory, logits) = graph.no_grad(|g| {
+            let memory = model.encode_batch_with_dropout(
+                g,
+                device,
+                &packed.source_ids,
+                packed.batch_size,
+                packed.seq_len,
+                Some(&packed.source_mask),
+                false,
+                &mut unused_rng,
+            )?;
+            let logits = model.decode_batch_with_dropout(
+                g,
+                device,
+                &packed.decoder_input_ids,
+                packed.batch_size,
+                packed.seq_len,
+                memory,
+                Some(&packed.source_mask),
+                false,
+                &mut unused_rng,
+            )?;
+            Ok((memory, logits))
+        })?;
 
-        let predictions = graph.nodes[logits].data.argmax(1, false)?.to_vec::<i64>();
-        total_correct += predictions
-            .iter()
-            .zip(&target_ids)
-            .filter(|(prediction, target)| **prediction as usize == **target)
-            .count();
-        tokens += target_ids.len();
+        let total_slots = packed.batch_size * packed.seq_len;
+        let flat_logits = graph.nodes[logits]
+            .data
+            .contiguous()?
+            .reshape(&[total_slots, vocab_size])?;
+        let targets = Tensor::from_slice(&packed.target_ids, &[total_slots], device)?;
+        let one_hot = targets.one_hot(vocab_size)?;
+        let log_probs = flat_logits.log_softmax(-1)?;
+        let nll = log_probs
+            .mul(&one_hot)?
+            .sum(&[1], false)?
+            .mul(&packed.valid_mask)?
+            .sum(&[0], true)?
+            .mul_scalar(-1.0)?;
+        total_loss = Some(match total_loss {
+            Some(total) => total.add(&nll)?,
+            None => nll,
+        });
 
-        let greedy = greedy_decode(graph, device, model, memory, example.tokens.len())?;
-        if greedy == example.target_tokens() {
-            exact_matches += 1;
+        let predictions = flat_logits.argmax(1, false)?;
+        let correct = predictions
+            .one_hot(vocab_size)?
+            .mul(&one_hot)?
+            .sum(&[1], false)?
+            .mul(&packed.valid_mask)?
+            .sum(&[0], true)?;
+        total_correct = Some(match total_correct {
+            Some(total) => total.add(&correct)?,
+            None => correct,
+        });
+        tokens += packed.valid_tokens;
+
+        let max_content_lens: Vec<usize> = chunk.iter().map(|ex| ex.tokens.len()).collect();
+        let greedy_batch = greedy_decode_batch(
+            graph,
+            device,
+            model,
+            memory,
+            packed.source_mask,
+            &max_content_lens,
+        )?;
+        for (predicted, example) in greedy_batch.iter().zip(chunk) {
+            if *predicted == example.target_tokens() {
+                exact_matches += 1;
+            }
         }
 
         graph.truncate(base_len);
     }
 
+    let total_loss = total_loss.expect("examples are non-empty").to_vec::<f32>()[0];
+    let total_correct = total_correct
+        .expect("examples are non-empty")
+        .to_vec::<f32>()[0];
+
     Ok(Seq2SeqEvaluation {
         step,
         loss: total_loss / tokens as f32,
-        token_accuracy: total_correct as f32 / tokens as f32,
+        token_accuracy: total_correct / tokens as f32,
         exact_match: exact_matches as f32 / examples.len() as f32,
         examples: examples.len(),
         tokens,
     })
 }
 
-/// Greedily decodes one reversed sequence from encoder `memory`.
-///
-/// The returned vector contains content tokens only; `[CLS]` and the terminating
-/// `[SEP]` are removed. At most `max_content_len + 1` tokens are generated, so a
-/// missing end token is reflected in the comparison by the caller.
-///
-/// # Errors
-///
-/// Returns an error if a model operation fails.
+/// Greedily decodes a batch of sequences simultaneously from batched encoder
+/// `memory` using a KV cache, honoring each sequence's own maximum length.
+fn greedy_decode_batch<R>(
+    graph: &Graph<R>,
+    device: &R::Device,
+    model: &Seq2SeqTransformer,
+    memory: NodeId,
+    source_mask: Tensor<R>,
+    max_content_lens: &[usize],
+) -> Result<Vec<Vec<usize>>>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+{
+    let batch_size = max_content_lens.len();
+    let max_content_len = max_content_lens.iter().copied().max().unwrap_or(0);
+    let vocab_size = model.vocab_size();
+    let mut cache = model.init_kv_cache(graph, memory, Some(source_mask))?;
+    let mut current_tokens = vec![BERT_CLS_TOKEN as i64; batch_size];
+    let mut finished = vec![false; batch_size];
+    let mut outputs: Vec<Vec<usize>> = max_content_lens
+        .iter()
+        .map(|&len| Vec::with_capacity(len))
+        .collect();
+
+    for step in 0..=max_content_len {
+        let logits = model.decode_step_cached_batch(graph, device, &current_tokens, &mut cache)?;
+        let rows = logits.to_vec::<f32>();
+
+        let mut any_active = false;
+        for row in 0..batch_size {
+            if finished[row] {
+                continue;
+            }
+            if step > max_content_lens[row] {
+                finished[row] = true;
+                current_tokens[row] = 0;
+                continue;
+            }
+            let start = row * vocab_size;
+            let next = rows[start..start + vocab_size]
+                .iter()
+                .enumerate()
+                .max_by(|left, right| left.1.total_cmp(right.1))
+                .map(|(index, _)| index)
+                .expect("the vocabulary is non-empty");
+            if next == BERT_SEP_TOKEN {
+                finished[row] = true;
+                current_tokens[row] = 0;
+            } else {
+                outputs[row].push(next);
+                current_tokens[row] = next as i64;
+                if step < max_content_lens[row] {
+                    any_active = true;
+                } else {
+                    finished[row] = true;
+                }
+            }
+        }
+        if !any_active {
+            break;
+        }
+    }
+
+    Ok(outputs)
+}
+
+/// Greedily decodes one reversed sequence from encoder `memory` using a KV cache.
 pub fn greedy_decode<R>(
     graph: &mut Graph<R>,
     device: &R::Device,
@@ -565,18 +844,15 @@ pub fn greedy_decode<R>(
 ) -> Result<Vec<usize>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
-    let mut prefix = vec![BERT_CLS_TOKEN];
+    let mut cache = model.init_kv_cache(graph, memory, None)?;
+    let mut current_token = BERT_CLS_TOKEN;
     let mut output = Vec::with_capacity(max_content_len);
 
     for _ in 0..=max_content_len {
-        let logits = model.decode(graph, device, &prefix, memory)?;
-        let last_row = graph.nodes[logits]
-            .data
-            .narrow(0, prefix.len() - 1, 1)?
-            .contiguous()?
-            .to_vec::<f32>();
+        let logits = model.decode_step_cached(graph, device, current_token, &mut cache)?;
+        let last_row = logits.to_vec::<f32>();
         let next = last_row
             .iter()
             .enumerate()
@@ -588,7 +864,7 @@ where
             break;
         }
         output.push(next);
-        prefix.push(next);
+        current_token = next;
     }
 
     Ok(output)
@@ -607,17 +883,58 @@ pub fn predict_reverse<R>(
 ) -> Result<Vec<usize>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     if example.tokens.is_empty() {
         return invalid("tokens", "must not be empty");
     }
 
     let base_len = parameter_prefix_len(&model.parameters());
-    let memory = model.encode(graph, device, &example.source_ids())?;
+    let memory = graph.no_grad(|g| model.encode(g, device, &example.source_ids()))?;
     let prediction = greedy_decode(graph, device, model, memory, example.tokens.len())?;
     graph.truncate(base_len);
     Ok(prediction)
+}
+
+fn targets_one_hot<R>(
+    target_ids: &[usize],
+    vocab_size: usize,
+    device: &R::Device,
+) -> Result<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+{
+    if target_ids.is_empty() {
+        return invalid("target_ids", "must not be empty");
+    }
+    if target_ids.iter().any(|&target| target >= vocab_size) {
+        return invalid("target_ids", "contains an ID outside the vocabulary");
+    }
+    let targets: Vec<i32> = target_ids.iter().map(|&target| target as i32).collect();
+    Tensor::from_slice(&targets, &[targets.len()], device)?.one_hot(vocab_size)
+}
+
+fn cross_entropy_with_one_hot<R>(
+    logits: &Tensor<R>,
+    one_hot: &Tensor<R>,
+    count: usize,
+) -> Result<(Tensor<R>, Tensor<R>)>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+{
+    let log_probabilities = logits.log_softmax(-1)?;
+    let target_log_probabilities = log_probabilities.mul(one_hot)?.sum(&[1], false)?;
+    let count = count as f64;
+    let loss = target_log_probabilities
+        .sum(&[0], true)?
+        .mul_scalar(-1.0 / count)?;
+
+    let probabilities = log_probabilities.exp()?;
+    let gradient = probabilities.sub(one_hot)?.mul_scalar(1.0 / count)?;
+
+    Ok((loss, gradient))
 }
 
 /// Computes mean token cross-entropy and its gradient with respect to logits.
@@ -630,15 +947,9 @@ fn cross_entropy_and_gradient<R>(
 ) -> Result<(Tensor<R>, Tensor<R>)>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
-    if target_ids.is_empty() {
-        return invalid("target_ids", "must not be empty");
-    }
-    if target_ids.iter().any(|&target| target >= vocab_size) {
-        return invalid("target_ids", "contains an ID outside the vocabulary");
-    }
-
+    let one_hot = targets_one_hot(target_ids, vocab_size, device)?;
     let shape = graph.nodes[logits].data.shape();
     if shape != [target_ids.len(), vocab_size] {
         return invalid(
@@ -649,21 +960,7 @@ where
             ),
         );
     }
-
-    let targets: Vec<i32> = target_ids.iter().map(|&target| target as i32).collect();
-    let targets = Tensor::from_slice(&targets, &[targets.len()], device)?;
-    let one_hot = targets.one_hot(vocab_size)?;
-    let log_probabilities = graph.nodes[logits].data.log_softmax(-1)?;
-    let target_log_probabilities = log_probabilities.mul(&one_hot)?.sum(&[1], false)?;
-    let count = target_ids.len() as f64;
-    let loss = target_log_probabilities
-        .sum(&[0], true)?
-        .mul_scalar(-1.0 / count)?;
-
-    let probabilities = log_probabilities.exp()?;
-    let gradient = probabilities.sub(&one_hot)?.mul_scalar(1.0 / count)?;
-
-    Ok((loss, gradient))
+    cross_entropy_with_one_hot(&graph.nodes[logits].data, &one_hot, target_ids.len())
 }
 
 fn parameter_prefix_len(parameters: &[NodeId]) -> usize {
@@ -692,10 +989,11 @@ fn invalid<T>(argument: &'static str, reason: impl Into<String>) -> Result<T> {
 pub fn run_seq2seq_reverse<R>(device: &R::Device) -> std::result::Result<(), Box<dyn StdError>>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+    R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
 {
     let arguments = ExampleArgs::parse(ExampleKind::Seq2Seq)?;
     let steps = arguments.steps.unwrap_or(DEFAULT_SEQ2SEQ_STEPS);
+    let batch_size = arguments.batch_size.unwrap_or(DEFAULT_SEQ2SEQ_BATCH_SIZE);
     let max_sequence_length = arguments.sequence_length.unwrap_or(DEFAULT_SEQ2SEQ_SEQ_LEN);
     let capacity = arguments.capacity;
 
@@ -748,7 +1046,7 @@ where
     println!("Transformer encoder-decoder sequence reversal (variable length)");
     println!("  backend:           {}", R::name());
     println!("  task:              d1 ... dL [SEP] -> [CLS] dL ... d1 [SEP]");
-    println!("  steps:             {steps}");
+    println!("  steps:             {steps} (batch_size={batch_size})");
     println!(
         "  sequences:         {} unique ({} train / {} validation / {} test)",
         pool.len(),
@@ -789,14 +1087,15 @@ where
         },
         &Seq2SeqTrainConfig {
             steps,
+            batch_size,
             progress_interval: validation_interval,
             optimizer: AdamWConfig {
-                learning_rate: arguments.learning_rate.unwrap_or(1e-3),
+                learning_rate: arguments.learning_rate.unwrap_or(3e-3),
                 weight_decay: 0.01,
                 ..AdamWConfig::default()
             },
             schedule: LRSchedule {
-                warmup_steps: validation_interval.min(100),
+                warmup_steps: validation_interval.min(50),
                 min_lr_ratio: 0.1,
             },
             validation_interval,
@@ -905,7 +1204,7 @@ mod tests {
         max_len: usize,
     ) -> Result<Seq2SeqTransformer>
     where
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         Seq2SeqTransformer::new(
             graph,
@@ -1009,6 +1308,7 @@ mod tests {
             },
             &Seq2SeqTrainConfig {
                 steps: 3,
+                batch_size: 4,
                 validation_interval: 2,
                 restore_best: false,
                 ..Seq2SeqTrainConfig::default()
@@ -1058,6 +1358,162 @@ mod tests {
                 .all(|&token| token < vocab.len() && token != BERT_CLS_TOKEN)
         );
         assert_eq!(graph.nodes.len(), base_len);
+        Ok(())
+    }
+
+    #[test]
+    fn test_gradcheck_batched_padded_cross_entropy() -> Result<()> {
+        use crate::autograd::gradcheck::assert_close_slice;
+
+        let device = CpuDevice::new();
+        let vocab_size = 8;
+        let examples = [
+            ReverseExample { tokens: vec![5] },       // length 1 + SEP = 2 valid slots, 2 padded
+            ReverseExample { tokens: vec![5, 6, 7] }, // length 3 + SEP = 4 valid slots
+        ];
+        let refs: Vec<&ReverseExample> = examples.iter().collect();
+        let packed = pack_batch(&refs, &device)?;
+
+        let mut logits_vals: Vec<f32> = (0..packed.batch_size * packed.seq_len * vocab_size)
+            .map(|i| ((i * 7 + 2) % 11) as f32 * 0.15 - 0.75)
+            .collect();
+        let mut g = Graph::<CpuRuntime>::new();
+        let node = g.variable(Tensor::from_slice(
+            &logits_vals,
+            &[packed.batch_size, packed.seq_len, vocab_size],
+            &device,
+        )?)?;
+        let (_, grad) =
+            batched_cross_entropy_and_gradient(&g, node, &packed, vocab_size, &device)?;
+        let analytic = grad.to_vec::<f32>();
+
+        // Padded slots in sequence 0 (positions 2 and 3) must receive exact zero gradient.
+        for &padded_grad in &analytic[2 * vocab_size..4 * vocab_size] {
+            assert_eq!(padded_grad, 0.0, "padded slot received non-zero gradient");
+        }
+
+        let eps = 2e-3_f32;
+        let mut numeric = Vec::with_capacity(logits_vals.len());
+        for idx in 0..logits_vals.len() {
+            let orig = logits_vals[idx];
+            logits_vals[idx] = orig + eps;
+            g.nodes[node].data = Tensor::from_slice(
+                &logits_vals,
+                &[packed.batch_size, packed.seq_len, vocab_size],
+                &device,
+            )?;
+            let loss_plus =
+                batched_cross_entropy_and_gradient(&g, node, &packed, vocab_size, &device)?
+                    .0
+                    .to_vec::<f32>()[0];
+
+            logits_vals[idx] = orig - eps;
+            g.nodes[node].data = Tensor::from_slice(
+                &logits_vals,
+                &[packed.batch_size, packed.seq_len, vocab_size],
+                &device,
+            )?;
+            let loss_minus =
+                batched_cross_entropy_and_gradient(&g, node, &packed, vocab_size, &device)?
+                    .0
+                    .to_vec::<f32>()[0];
+
+            logits_vals[idx] = orig;
+            numeric.push((loss_plus - loss_minus) / (2.0 * eps));
+        }
+
+        assert_close_slice(&analytic, &numeric, 2e-3, 2e-2, "seq2seq_batched_ce");
+        Ok(())
+    }
+
+    #[test]
+    fn test_batched_greedy_decode_matches_single_greedy_decode() -> Result<()> {
+        let device = CpuDevice::new();
+        let (vocab, digits) = test_vocab_and_digits();
+        let mut graph = Graph::<CpuRuntime>::new();
+        let model = test_model(&mut graph, &device, vocab.len(), 6)?;
+        let examples = vec![
+            ReverseExample {
+                tokens: vec![digits[1]],
+            },
+            ReverseExample {
+                tokens: vec![digits[2], digits[3], digits[4]],
+            },
+            ReverseExample {
+                tokens: vec![digits[5], digits[6]],
+            },
+        ];
+
+        let mut single_preds = Vec::new();
+        for ex in &examples {
+            single_preds.push(predict_reverse(&mut graph, &device, &model, ex)?);
+        }
+
+        let refs: Vec<&ReverseExample> = examples.iter().collect();
+        let packed = pack_batch(&refs, &device)?;
+        let mut rng = StdRng::seed_from_u64(0);
+        let mem = model.encode_batch_with_dropout(
+            &mut graph,
+            &device,
+            &packed.source_ids,
+            packed.batch_size,
+            packed.seq_len,
+            Some(&packed.source_mask),
+            false,
+            &mut rng,
+        )?;
+        let max_content_lens: Vec<usize> = examples.iter().map(|ex| ex.tokens.len()).collect();
+        let batched_preds = greedy_decode_batch(
+            &graph,
+            &device,
+            &model,
+            mem,
+            packed.source_mask,
+            &max_content_lens,
+        )?;
+        assert_eq!(batched_preds, single_preds);
+        Ok(())
+    }
+
+    #[test]
+    fn test_wgpu_seq2seq_train_and_eval_runs() -> Result<()> {
+        use numr::runtime::wgpu::{WgpuDevice, WgpuRuntime, is_wgpu_available};
+        if !is_wgpu_available() {
+            return Ok(());
+        }
+
+        let device = WgpuDevice::new(0);
+        let (vocab, digits) = test_vocab_and_digits();
+        let mut data_rng = StdRng::seed_from_u64(17);
+        let pool = generate_unique_examples(30, &digits, 3, &mut data_rng)?;
+        let (training, validation, test) = split_train_validation_test(&pool, &mut data_rng);
+        let mut graph = Graph::<WgpuRuntime>::new();
+        let model = test_model(&mut graph, &device, vocab.len(), 6)?;
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let history = train_seq2seq(
+            &mut graph,
+            &device,
+            &model,
+            Seq2SeqTrainingSet {
+                train_examples: &training,
+                validation_examples: &validation,
+                test_examples: &test,
+            },
+            &Seq2SeqTrainConfig {
+                steps: 2,
+                batch_size: 4,
+                validation_interval: 2,
+                restore_best: false,
+                ..Seq2SeqTrainConfig::default()
+            },
+            &mut rng,
+        )?;
+
+        assert_eq!(history.steps_run, 2);
+        assert!(history.losses.iter().all(|l| l.is_finite()));
+        assert!(history.final_evaluation.unwrap().loss.is_finite());
+        assert!(history.final_test_evaluation.unwrap().loss.is_finite());
         Ok(())
     }
 }

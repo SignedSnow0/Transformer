@@ -7,6 +7,7 @@
 
 use super::normal_init;
 use crate::autograd::{self, Graph};
+use numr::ops::GemmEpilogueOps;
 use numr::prelude::*;
 
 /// Learned embedding table mapping integer token IDs to dense vectors.
@@ -49,8 +50,21 @@ impl TokenEmbedding {
     ) -> Result<Self>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
+        if vocab_size == 0 || d_model == 0 {
+            return Err(Error::InvalidArgument {
+                arg: "embedding dimensions",
+                reason: "vocab_size and d_model must be greater than zero".to_string(),
+            });
+        }
+        if vocab_size > i32::MAX as usize {
+            return Err(Error::InvalidArgument {
+                arg: "vocab_size",
+                reason: format!("vocab_size ({vocab_size}) exceeds i32::MAX"),
+            });
+        }
+
         let std = 1.0 / (d_model as f32).sqrt();
         let table = graph.variable(Tensor::from_slice(
             &normal_init(vocab_size * d_model, std),
@@ -85,7 +99,7 @@ impl TokenEmbedding {
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         if token_ids.is_empty() {
             return Err(Error::InvalidArgument {
@@ -100,22 +114,23 @@ impl TokenEmbedding {
             });
         }
 
-        let d_model = graph.nodes[self.table].data.shape()[1];
         let indices_1d: Vec<i64> = token_ids.iter().map(|&id| id as i64).collect();
-        let indices_2d: Vec<i64> = token_ids
-            .iter()
-            .flat_map(|&id| std::iter::repeat_n(id as i64, d_model))
-            .collect();
+        let indices_1d = Tensor::from_slice(&indices_1d, &[token_ids.len()], device)?;
 
-        let indices_1d =
-            graph.variable(Tensor::from_slice(&indices_1d, &[token_ids.len()], device)?)?;
-        let indices_2d = graph.variable(Tensor::from_slice(
-            &indices_2d,
-            &[token_ids.len(), d_model],
-            device,
-        )?)?;
+        graph.embedding_lookup(self.table, indices_1d)
+    }
 
-        graph.embedding_lookup(self.table, indices_1d, indices_2d)
+    /// Looks up a pre-built device index tensor of shape `[seq_len]` or `[batch, seq_len]`.
+    pub fn forward_tensor<R>(
+        &self,
+        graph: &mut Graph<R>,
+        indices: Tensor<R>,
+    ) -> Result<autograd::NodeId>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+    {
+        graph.embedding_lookup(self.table, indices)
     }
 }
 
@@ -175,7 +190,11 @@ mod tests {
         let out = embedding.forward(&mut graph, &device, &[1, 1])?;
         graph.backward_with_grad(out, Tensor::ones(&[2, 2], DType::F32, &device)?)?;
 
-        let grad = graph.nodes[embedding.table].grad.to_vec::<f32>();
+        let grad = graph.nodes[embedding.table]
+            .grad
+            .as_ref()
+            .expect("embedding table should have a gradient")
+            .to_vec::<f32>();
         assert_eq!(grad, vec![0.0, 0.0, 2.0, 2.0, 0.0, 0.0]);
 
         Ok(())
@@ -200,6 +219,8 @@ mod tests {
         assert!(
             graph.nodes[embedding.table]
                 .grad
+                .as_ref()
+                .expect("embedding table should have a gradient")
                 .to_vec::<f32>()
                 .iter()
                 .any(|&gradient| gradient.abs() > 1e-8),
@@ -207,5 +228,13 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_embedding_rejects_zero_dimensions() {
+        let device = CpuDevice::new();
+        let mut graph = Graph::<numr::runtime::cpu::CpuRuntime>::new();
+        assert!(TokenEmbedding::new(&mut graph, &device, 0, 4).is_err());
+        assert!(TokenEmbedding::new(&mut graph, &device, 5, 0).is_err());
     }
 }

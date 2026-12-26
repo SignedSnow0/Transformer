@@ -28,7 +28,8 @@ pub mod encoding;
 pub mod examples;
 
 use crate::autograd::{self, Graph};
-use crate::transformer::{Encoder, TokenEmbedding, kaiming_init, linear};
+use crate::transformer::{Encoder, TokenEmbedding, kaiming_init};
+use numr::ops::GemmEpilogueOps;
 use numr::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -119,7 +120,7 @@ impl BertEmbeddings {
     ) -> Result<Self>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         if vocab_size == 0 || d_model == 0 || max_len == 0 {
             return invalid("embedding dimensions", "must all be greater than zero");
@@ -155,7 +156,7 @@ impl BertEmbeddings {
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         if token_ids.is_empty() {
             return invalid("token_ids", "must not be empty");
@@ -180,14 +181,19 @@ impl BertEmbeddings {
             return invalid("token_ids", "contains an ID outside the vocabulary");
         }
 
-        let positions: Vec<usize> = (0..token_ids.len()).collect();
+        let positions = graph.positions_tensor(device, token_ids.len())?;
         let token = self.token.forward(graph, device, token_ids)?;
-        let position = self.position.forward(graph, device, &positions)?;
+        let position = self.position.forward_tensor(graph, positions)?;
         let token_type = self.token_type.forward(graph, device, token_type_ids)?;
         let token_and_position = graph.sum(token, position)?;
-        let combined = graph.sum(token_and_position, token_type)?;
 
-        graph.layer_norm(combined, self.gamma, self.beta, BERT_LAYER_NORM_EPS)
+        graph.fused_add_layer_norm(
+            token_and_position,
+            token_type,
+            self.gamma,
+            self.beta,
+            BERT_LAYER_NORM_EPS,
+        )
     }
 
     /// Applies the embedding stack with optional dropout after LayerNorm.
@@ -196,6 +202,7 @@ impl BertEmbeddings {
     /// position, and segment embeddings with LayerNorm and then applies
     /// dropout; this block does the same, once, before the encoder layers.
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub fn forward_with_dropout<R>(
         &self,
         graph: &mut Graph<R>,
@@ -208,7 +215,7 @@ impl BertEmbeddings {
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let normalized = self.forward(graph, device, token_ids, token_type_ids)?;
         if training {
@@ -265,7 +272,7 @@ impl BertMlmHead {
     ) -> Result<Self>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         if d_model == 0 || vocab_size == 0 {
             return invalid("MLM dimensions", "must all be greater than zero");
@@ -319,7 +326,7 @@ impl BertMlmHead {
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let mut unused_rng = StdRng::seed_from_u64(0);
         self.forward_with_dropout(
@@ -333,6 +340,7 @@ impl BertMlmHead {
     }
 
     /// Produces logits with optional dropout after the dense projection.
+    #[allow(dead_code)]
     pub fn forward_with_dropout<R>(
         &self,
         graph: &mut Graph<R>,
@@ -344,10 +352,9 @@ impl BertMlmHead {
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
-        let dense = linear(graph, hidden, self.dense_w, self.dense_b)?;
-        let activated = graph.gelu(dense)?;
+        let activated = graph.linear_gelu(hidden, self.dense_w, self.dense_b)?;
         let activated = if training {
             graph.dropout(activated, dropout_probability, rng)?
         } else {
@@ -355,19 +362,17 @@ impl BertMlmHead {
         };
         let normalized = graph.layer_norm(activated, self.gamma, self.beta, BERT_LAYER_NORM_EPS)?;
 
-        let vocab_w = match (self.vocab_w, tied_token_embedding) {
-            (Some(weight), _) => weight,
-            (None, Some(table)) => graph.transpose(table)?,
-            (None, None) => {
-                return invalid(
-                    "tied_token_embedding",
-                    "is required when the MLM head uses tied embeddings",
-                );
+        match (self.vocab_w, tied_token_embedding) {
+            (Some(weight), _) => graph.linear(normalized, weight, self.vocab_b),
+            (None, Some(table)) => {
+                let logits = graph.matmul_transpose_b(normalized, table)?;
+                graph.sum(logits, self.vocab_b)
             }
-        };
-
-        let logits = graph.matmul(normalized, vocab_w)?;
-        graph.sum(logits, self.vocab_b)
+            (None, None) => invalid(
+                "tied_token_embedding",
+                "is required when the MLM head uses tied embeddings",
+            ),
+        }
     }
 
     /// Returns the trainable MLM-head parameters.
@@ -410,7 +415,7 @@ impl Bert {
     pub fn new<R>(graph: &mut Graph<R>, device: &R::Device, config: BertConfig) -> Result<Self>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         config.validate()?;
 
@@ -463,7 +468,7 @@ impl Bert {
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let mut unused_rng = StdRng::seed_from_u64(0);
         self.encode_with_dropout(
@@ -488,7 +493,7 @@ impl Bert {
     ) -> Result<autograd::NodeId>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let mut hidden = self.embeddings.forward_with_dropout(
             graph,
@@ -519,6 +524,7 @@ impl Bert {
     /// # Errors
     ///
     /// Returns an error if the input is invalid or a tensor operation fails.
+    #[allow(dead_code)]
     pub fn forward<R>(
         &self,
         graph: &mut Graph<R>,
@@ -528,7 +534,7 @@ impl Bert {
     ) -> Result<BertOutput>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let mut unused_rng = StdRng::seed_from_u64(0);
         self.forward_with_dropout(
@@ -542,6 +548,7 @@ impl Bert {
     }
 
     /// Runs the full model with dropout controlled by `training`.
+    #[allow(dead_code)]
     pub fn forward_with_dropout<R>(
         &self,
         graph: &mut Graph<R>,
@@ -553,7 +560,7 @@ impl Bert {
     ) -> Result<BertOutput>
     where
         R: Runtime<DType = DType>,
-        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
     {
         let hidden =
             self.encode_with_dropout(graph, device, token_ids, token_type_ids, training, rng)?;
@@ -572,6 +579,71 @@ impl Bert {
         )?;
 
         Ok(BertOutput { logits })
+    }
+
+    /// Runs the encoder, gathers only `masked_positions`, and projects those
+    /// positions through the MLM head.
+    ///
+    /// This avoids projecting unmasked positions through the `[d_model, vocab_size]`
+    /// vocabulary matrix during MLM training and evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_masked_with_dropout<R>(
+        &self,
+        graph: &mut Graph<R>,
+        device: &R::Device,
+        token_ids: &[usize],
+        token_type_ids: &[usize],
+        masked_positions: &[usize],
+        training: bool,
+        rng: &mut impl RngExt,
+    ) -> Result<BertOutput>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+    {
+        let hidden =
+            self.encode_with_dropout(graph, device, token_ids, token_type_ids, training, rng)?;
+        let selected_hidden = graph.gather_rows(hidden, masked_positions)?;
+        let tied = if self.config.tie_word_embeddings {
+            Some(self.embeddings.token.table)
+        } else {
+            None
+        };
+        let logits = self.mlm.forward_with_dropout(
+            graph,
+            selected_hidden,
+            tied,
+            self.config.dropout,
+            training,
+            rng,
+        )?;
+
+        Ok(BertOutput { logits })
+    }
+
+    /// Runs the encoder and MLM head only for `masked_positions` without dropout.
+    pub fn forward_masked<R>(
+        &self,
+        graph: &mut Graph<R>,
+        device: &R::Device,
+        token_ids: &[usize],
+        token_type_ids: &[usize],
+        masked_positions: &[usize],
+    ) -> Result<BertOutput>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: TensorOps<R> + CompareOps<R> + ScalarOps<R> + IndexingOps<R> + GemmEpilogueOps<R>,
+    {
+        let mut unused_rng = StdRng::seed_from_u64(0);
+        self.forward_masked_with_dropout(
+            graph,
+            device,
+            token_ids,
+            token_type_ids,
+            masked_positions,
+            false,
+            &mut unused_rng,
+        )
     }
 
     /// Returns every trainable parameter in deterministic order.
@@ -649,6 +721,8 @@ mod tests {
 
         let gradient = graph.nodes[model.embeddings.token.table]
             .grad
+            .as_ref()
+            .expect("tied token embedding should have a gradient")
             .to_vec::<f32>();
         assert!(
             gradient.iter().any(|value| value.abs() > 1e-8),
@@ -688,6 +762,56 @@ mod tests {
                 .forward(&mut graph, &device, &token_ids, &token_type_ids)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_gradcheck_bert_tied_masked_mlm() -> Result<()> {
+        use crate::autograd::gradcheck::{check_directional_grads, upstream_weights};
+
+        let (device, mut graph, model) = build(true)?;
+        let token_ids = [2, 5, 4, 3, 7, 4, 3];
+        let token_type_ids = [0, 0, 0, 0, 1, 1, 1];
+        let masked_positions = [2, 5];
+        let parameters = model.parameters();
+        let base_len = graph.nodes.len();
+
+        let weights = upstream_weights(masked_positions.len() * model.vocab_size());
+        let seed = Tensor::from_slice(&weights, &[masked_positions.len(), model.vocab_size()], &device)?;
+        let out = model.forward_masked(
+            &mut graph,
+            &device,
+            &token_ids,
+            &token_type_ids,
+            &masked_positions,
+        )?;
+        graph.backward_with_grad(out.logits, seed)?;
+        graph.truncate(base_len);
+
+        check_directional_grads(
+            &mut graph,
+            &device,
+            &parameters,
+            |g| {
+                let y = g.no_grad(|g| {
+                    model.forward_masked(g, &device, &token_ids, &token_type_ids, &masked_positions)
+                })?;
+                let vals = g.nodes[y.logits].data.to_vec::<f32>();
+                g.truncate(base_len);
+                Ok(vals
+                    .iter()
+                    .zip(&weights)
+                    .map(|(&v, &w)| f64::from(v) * f64::from(w))
+                    .sum())
+            },
+            41,
+            5,
+            2e-3,
+            5e-3,
+            3e-2,
+            "bert_tied_masked_mlm",
+        )?;
+
         Ok(())
     }
 }
